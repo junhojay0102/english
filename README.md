@@ -26,17 +26,18 @@
 | `study_lab_poca_v1` | 포카 바인더 v2 (study-lab·함보카 공유) |
 | `study_lab_time_v1` | 공부 시간 트래킹 v1 (study-lab·함보카 공유) |
 | `omr.v1.pat` | GitHub PAT 토큰 (OMR·study-lab·english 세 앱 공통 — 한 번 넣으면 자동 동기화) |
-| `hamboka.list.stars` | 📖 암기 리스트 별표(모름) `{v:1, ids:{cardId:1}, updatedAt}` — 로컬 전용, FSRS·포카·공부 시간과 무관(동기화 안 함) |
+| `hamboka.list.stars` | 📖 암기 리스트 별표(모름) `{v:1, marks:{cardId:{v:1|0,t:ms}}, resetAt, updatedAt}` — ☁ sync.js 로 기기 간 동기화(`progress.json` `listStars`). FSRS·포카·공부 시간·시청권과 무관 |
 
 ## 동기화 (`sync.js`)
 
 - 읽기: `https://junhojay0102.github.io/study-lab/data/progress.json` (토큰 없이 공개 읽기)
 - 쓰기: GitHub Contents API `PUT /repos/junhojay0102/study-lab/contents/data/progress.json` (`omr.v1.pat` 토큰이 있을 때만, 변경 후 ~1.5초 디바운스)
-- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선
+- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않음
 - 화면 오른쪽 위(또는 푸터) `☁` 상태 칩을 누르면 토큰을 넣거나 지울 수 있습니다. 토큰은 어디에도 기록·전송되지 않고 이 브라우저 localStorage에만 저장됩니다.
 
 ## 테스트
 
 ```bash
-node qa/sync.test.js   # 병합 로직 단위 테스트 (포카 합집합·시간 max/reset_seq·FSRS 최신 우선·409 재시도)
+node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 — 별표 listStars 병합·resetAt 포함
+python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기화 브라우저 QA
 ```

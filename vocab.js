@@ -3,7 +3,8 @@
  *  - FSRS-4.5 기반 간격 반복 스케줄러(목표 기억률 R=0.95, 시험일 역산·클램핑)
  *  - 6모드: 플래시카드 · 4지선다 · 예문 빈칸 · 받아쓰기/스펠링 · 깜빡이(+TTS) · 실전 모의시험
  *  - 📖 암기 리스트(비퀴즈): 클래스카드식 세로 스크롤 리스트 · 모두 보기/뜻 가리기/영단어 가리기 · 전체/별표(모름)/미암기 필터
- *    별표는 localStorage "hamboka.list.stars" 별도 키. 리스트 조작으로는 FSRS·포카 조각·공부 시간·시청권(RSA 영수증)이 오르지 않는다.
+ *    별표는 localStorage "hamboka.list.stars" 별도 키 — ☁ sync.js 로 기기 간 동기화(단어별 {v:1|0, t:ms} · 해제도 tombstone).
+ *    리스트 조작으로는 FSRS·포카 조각·공부 시간·시청권(RSA 영수증)이 오르지 않는다.
  *  - 투바투 포카 조각: study-lab 과 같은 오리진의 localStorage "study_lab_poca_v1" 공유 (v2 스키마)
  *    정답 누적 20개마다 조각 1개(ENG_STREAK_n), 확률 범규40·태현25·수빈20·연준10·휴닝카이5 → 시즌 1/2 선택
  *    총 10장(시즌 1 Perfect Storm + 시즌 2 7TH YEAR), 4조각=1장, 완성 카드 중복 4개 = ✨ 스페셜 업그레이드 / 🔁 교환
@@ -911,32 +912,64 @@
   }
 
   /* ── 📖 비퀴즈 암기 리스트 별표 저장소 (hamboka.list.stars) ──
-   *  · omr_vocab_v1(FSRS·진도) / study_lab_poca_v1 / study_lab_time_v1 / 시청권 영수증과 완전히 분리된 로컬 전용 키.
+   *  · omr_vocab_v1(FSRS·진도) / study_lab_poca_v1 / study_lab_time_v1 / 시청권 영수증과 완전히 분리된 로컬 키.
+   *  · ☁ sync.js 의 progress.json(listStars)으로 기기 간 동기화 — 단어별 {v:1|0, t:ms} mark.
+   *    해제(v:0)도 tombstone 으로 남겨 옛 기기의 별표가 되살아나지 않게 하고,
+   *    학습 기록 초기화(resetProgress) 때는 resetAt tombstone 을 남겨 양쪽 기기의 별표를 깨끗이 비운다.
+   *  · 이전 형식({v:1, ids:{id:1}, updatedAt})도 그대로 읽는다.
    *  · 리스트에서 스크롤·탭(펼치기)·별표만 해서는 FSRS·포카 조각·공부 시간·시청권이 변하지 않는다. */
   const ListStore = (function () {
     const KEY = LIST_STAR_KEY;
-    function load() {
-      const ids = {};
+    function parse() {
+      const st = { marks: {}, resetAt: 0, updatedAt: 0 };
       try {
         const raw = JSON.parse(localStorage.getItem(KEY) || "null");
-        const src = raw && raw.ids && typeof raw.ids === "object" ? raw.ids : {};
-        Object.keys(src).forEach(function (k) { if (src[k]) ids[k] = 1; });
+        if (!raw || typeof raw !== "object") return st;
+        st.resetAt = Math.max(0, Math.floor(Number(raw.resetAt) || 0));
+        st.updatedAt = Math.max(0, Math.floor(Number(raw.updatedAt) || 0));
+        if (raw.marks && typeof raw.marks === "object") {
+          Object.keys(raw.marks).forEach(function (id) {
+            const m = raw.marks[id];
+            if (!m || typeof m !== "object") return;
+            st.marks[id] = { v: m.v ? 1 : 0, t: Math.max(0, Math.floor(Number(m.t) || 0)) };
+          });
+        } else if (raw.ids && typeof raw.ids === "object") { // 이전 형식 호환
+          Object.keys(raw.ids).forEach(function (id) { if (raw.ids[id]) st.marks[id] = { v: 1, t: st.updatedAt }; });
+        }
       } catch (e) { /* 손상된 값은 빈 별표로 */ }
-      return ids;
+      return st;
     }
-    function save(ids) {
-      try { localStorage.setItem(KEY, JSON.stringify({ v: 1, ids: ids, updatedAt: Date.now() })); } catch (e) { /* 저장소 차단 */ }
+    function persist(st) {
+      try {
+        localStorage.setItem(KEY, JSON.stringify({ v: 1, marks: st.marks, resetAt: st.resetAt, updatedAt: st.updatedAt }));
+      } catch (e) { /* 저장소 차단 */ }
+    }
+    function isOn(st, id) {
+      const m = st.marks[id];
+      return !!(m && m.v === 1 && !(st.resetAt > 0 && !(m.t > st.resetAt)));
+    }
+    function load() {
+      const st = parse();
+      const ids = {};
+      Object.keys(st.marks).forEach(function (id) { if (isOn(st, id)) ids[id] = 1; });
+      return ids;
     }
     function toggle(id) {
       if (!id) return false;
-      const ids = load();
-      let on;
-      if (ids[id]) { delete ids[id]; on = false; } else { ids[id] = 1; on = true; }
-      save(ids);
+      const st = parse();
+      const on = !isOn(st, id);
+      const now = Math.max(Date.now(), st.resetAt + 1); // 초기화 직후 같은 ms 에도 새 별표는 t > resetAt
+      st.marks[id] = { v: on ? 1 : 0, t: now };
+      st.updatedAt = now;
+      persist(st);
       return on;
     }
+    function reset(t) {
+      const now = Math.max(0, Math.floor(Number(t) || Date.now()));
+      persist({ marks: {}, resetAt: now, updatedAt: now });
+    }
     function clear() { try { localStorage.removeItem(KEY); } catch (e) { /* */ } }
-    return { KEY: KEY, load: load, toggle: toggle, clear: clear };
+    return { KEY: KEY, load: load, toggle: toggle, reset: reset, clear: clear };
   })();
 
   /* ── 토스트 ── */
@@ -1870,7 +1903,7 @@
     let hint;
     if (mask === "meaning") hint = "뜻을 가렸어요 — 행을 탭하면 그 단어의 뜻만 펼쳐져요";
     else if (mask === "word") hint = "영단어를 가렸어요 — 행을 탭하면 그 단어의 영단어만 펼쳐져요";
-    else hint = "☆ 별표(모름)는 이 기기에만 저장 · 리스트에서는 포카 조각·FSRS·시청권이 오르지 않아요";
+    else hint = "☆ 별표(모름)는 ☁ 기기 간 동기화 — 리스트에서는 포카 조각·FSRS·시청권이 오르지 않아요";
 
     let body = "";
     if (!shown) {
@@ -2472,7 +2505,7 @@
     App.state.resetAt = now;
     App.state.updatedAt = now;
     saveState();
-    ListStore.clear();
+    ListStore.reset(now); // 별표도 resetAt tombstone 으로 비워 다른 기기에서 부활하지 않게
     App.ui.session = null; App.ui.exam = null; App.ui.blinker = null;
     App.ui.list = null;
     App.ui.view = "home"; App.ui.tab = "home";

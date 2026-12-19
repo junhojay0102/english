@@ -8,6 +8,8 @@
  *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
  *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
  *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
+ *      stars     : 📖 암기 리스트 별표(hamboka.list.stars) 단어별 {v:1|0, t:ms} 최신 우선 (해제는 tombstone)
+ *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
  *  - 409 Conflict: 원격을 다시 읽고 재병합 후 1회 재시도
  *  - 토큰은 절대 파일/로그/화면에 노출하지 않는다 (모달에는 '저장됨/없음'만 표시)
@@ -111,6 +113,10 @@
     if (k === K.reward) {
       return !Core.normalizeReward(val);
     }
+    if (k === K.stars) {
+      var st = Core.normalizeStars(val);
+      return Object.keys(Core.starsActiveIds(st)).length === 0 && !st.resetAt;
+    }
     return false;
   }
 
@@ -122,13 +128,14 @@
       kor: readJson(K.kor),
       vocab: readJson(K.vocab),
       reward: readJson(K.reward),
+      stars: readJson(K.stars),
       ts: { science: S.meta.science, korean: S.meta.korean, vocab: S.meta.vocab }
     };
   }
 
   function takeSnapshots() {
     S.snapshots = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward].forEach(function (k) {
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars].forEach(function (k) {
       var r = readRaw(k);
       S.snapshots[k] = r == null ? null : r;
     });
@@ -149,6 +156,7 @@
     desired[K.kor] = doc.study_lab.korean;
     desired[K.vocab] = Core.vocabForStorage(doc.vocab);
     desired[K.reward] = doc.reward || null;
+    desired[K.stars] = Core.starsForStorage(doc.listStars);
 
     var changed = [];
     Object.keys(desired).forEach(function (k) {
@@ -396,7 +404,7 @@
         any = true;
       }
     });
-    [K.poca, K.time, K.reward].forEach(function (k) {
+    [K.poca, K.time, K.reward, K.stars].forEach(function (k) {
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
@@ -418,7 +426,7 @@
       if (readToken()) schedulePush(0); else setStatus("readonly");
       return;
     }
-    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward];
+    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars];
     if (tracked.indexOf(e.key) === -1) return;
     S.snapshots[e.key] = e.newValue;
     dispatchApplied([e.key]);
@@ -607,7 +615,8 @@
       sci: "study_lab_study_science_v1",
       kor: "study_lab_study_korean_v1",
       vocab: "omr_vocab_v1",
-      reward: "study_lab_reward_receipt_v1"
+      reward: "study_lab_reward_receipt_v1",
+      stars: "hamboka.list.stars"
     },
     debounceMs: 1500,
     pollMs: 1000
@@ -950,6 +959,61 @@
     return out;
   }
 
+  /* ── 📖 별표 (함보카 암기 리스트 · hamboka.list.stars) ──
+   *  · 로컬 저장: { v:1, marks:{id:{v:1|0,t:ms}}, resetAt, updatedAt } (이전 형식 {ids:{id:1}, updatedAt} 도 읽는다)
+   *  · 병합: 단어별 t(시각)가 최신인 쪽 · 같으면 v=1 우선(결정적) · 해제(v:0)도 tombstone 으로 남아 옛 기기의 별표를 되살리지 않는다
+   *  · 학습 기록 초기화(vocab.resetAt) 시각 이하(t <= resetAt)의 별표·해제는 버리고, 초기화 이후 새 별표(t > resetAt)만 유지한다
+   *  · FSRS·포카 조각·공부 시간·시청권(RSA 영수증)과 완전히 분리된 필드 */
+  function normalizeStars(raw) {
+    var d = { v: 1, marks: {}, resetAt: 0, updatedAt: 0 };
+    if (!isObj(raw)) return d;
+    d.resetAt = Math.max(0, Math.floor(num(raw.resetAt)));
+    d.updatedAt = Math.max(0, Math.floor(num(raw.updatedAt)));
+    if (isObj(raw.marks)) {
+      Object.keys(raw.marks).forEach(function (id) {
+        var m = raw.marks[id];
+        if (!isObj(m)) return;
+        d.marks[id] = { v: m.v ? 1 : 0, t: Math.max(0, Math.floor(num(m.t))) };
+      });
+    } else if (isObj(raw.ids)) {
+      /* 이전 형식({v:1, ids:{id:1}, updatedAt}) → marks {v:1, t:updatedAt} */
+      Object.keys(raw.ids).forEach(function (id) {
+        if (raw.ids[id]) d.marks[id] = { v: 1, t: d.updatedAt };
+      });
+    }
+    return d;
+  }
+  function starsActiveIds(stars) {
+    var S = normalizeStars(stars);
+    var ids = {};
+    Object.keys(S.marks).forEach(function (id) {
+      var m = S.marks[id];
+      if (m.v === 1 && !(S.resetAt > 0 && !(m.t > S.resetAt))) ids[id] = 1;
+    });
+    return ids;
+  }
+  function starsForStorage(stars) { return normalizeStars(stars); }
+  function mergeStars(a, b, vocabResetAt) {
+    var A = normalizeStars(a), B = normalizeStars(b);
+    var floor = Math.max(A.resetAt, B.resetAt, Math.max(0, Math.floor(num(vocabResetAt))));
+    var out = { v: 1, marks: {}, resetAt: floor, updatedAt: Math.max(A.updatedAt, B.updatedAt) };
+    var ids = {};
+    Object.keys(A.marks).concat(Object.keys(B.marks)).forEach(function (id) { ids[id] = true; });
+    Object.keys(ids).forEach(function (id) {
+      var ma = A.marks[id], mb = B.marks[id];
+      var win;
+      if (ma && !mb) win = ma;
+      else if (mb && !ma) win = mb;
+      else if (mb.t > ma.t) win = mb;
+      else if (ma.t > mb.t) win = ma;
+      else win = ma.v >= mb.v ? ma : mb; /* 같은 시각이면 1 우선(결정적) */
+      if (floor > 0 && !(win.t > floor)) return; /* 리셋 이전 별표·해제는 되살리지 않음 */
+      out.marks[id] = { v: win.v, t: win.t };
+      if (win.t > out.updatedAt) out.updatedAt = win.t;
+    });
+    return out;
+  }
+
   /* ── 문서 ── */
   function emptyDoc() {
     return {
@@ -963,6 +1027,7 @@
         updated_at: { science: 0, korean: 0 }
       },
       vocab: Object.assign(defaultVocab(), { updatedAt: 0 }),
+      listStars: normalizeStars(null),
       reward: null
     };
   }
@@ -983,6 +1048,7 @@
         updated_at: { science: num(ts.science), korean: num(ts.korean) }
       },
       vocab: v,
+      listStars: normalizeStars(r.listStars),
       reward: normalizeReward(r.reward)
     };
   }
@@ -1012,6 +1078,7 @@
         updated_at: { science: Math.max(sciLocalTs, sciRemoteTs), korean: Math.max(korLocalTs, korRemoteTs) }
       },
       vocab: vocab,
+      listStars: mergeStars(ls.stars != null ? ls.stars : ls.listStars, R.listStars, vocab.resetAt),
       reward: mergeReward(ls.reward, R.reward)
     };
   }
@@ -1022,6 +1089,7 @@
       time: d.time,
       study_lab: { science: d.study_lab.science, korean: d.study_lab.korean },
       vocab: vocabForStorage(d.vocab),
+      listStars: normalizeStars(d.listStars),
       reward: d.reward
     };
   }
@@ -1032,6 +1100,7 @@
       time: normalizeTime(l.time),
       study_lab: { science: normalizeSci(l.sci), korean: normalizeKor(l.kor) },
       vocab: normalizeVocab(l.vocab),
+      listStars: normalizeStars(l.stars != null ? l.stars : l.listStars),
       reward: normalizeReward(l.reward)
     };
   }
@@ -1046,6 +1115,7 @@
     mergeSci: mergeSci, mergeKor: mergeKor, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
     defaultVocab: defaultVocab, normalizeVocab: normalizeVocab, vocabForStorage: vocabForStorage,
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
+    normalizeStars: normalizeStars, mergeStars: mergeStars, starsActiveIds: starsActiveIds, starsForStorage: starsForStorage,
     normalizeReward: normalizeReward, mergeReward: mergeReward,
     emptyDoc: emptyDoc, normalizeDoc: normalizeDoc, mergeDocs: mergeDocs, dataOfDoc: dataOfDoc, dataOfLocal: dataOfLocal
   };
