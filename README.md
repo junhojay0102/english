@@ -12,7 +12,7 @@
 | 파일 | 설명 |
 | --- | --- |
 | `index.html` | 영어 허브 — 함보카 단어장 · HYP English · 다락원 MP3 카드, OMR·study-lab 바로가기 |
-| `vocab.html` · `vocab.js` · `vocab.css` | 함보카 VoCat×FSRS 95% 영단어 (클래스카드 '함보카 01' DAY 01~30 · 1,202단어) |
+| `vocab.html` · `vocab.js` · `vocab.css` | 함보카 VoCat×FSRS 95% 영단어 (클래스카드 '함보카 01' DAY 01~30 · 1,202단어) + 📖 암기 리스트(비퀴즈 훑어보기) |
 | `data/hamboka.json` | 함보카 01 단어 데이터 |
 | `assets/poca/*.webp` | 포카 조각 팝업용 카드 이미지 (시즌 1 5장 + 시즌 2 5장) |
 | `sync.js` | GitHub 실시간 진척도 동기화 (사진·공부 시간·학습 상태 → `junhojay0102/study-lab` `data/progress.json`) |
@@ -26,6 +26,7 @@
 | `study_lab_poca_v1` | 포카 바인더 v2 (study-lab·함보카 공유) |
 | `study_lab_time_v1` | 공부 시간 트래킹 v1 (study-lab·함보카 공유) |
 | `omr.v1.pat` | GitHub PAT 토큰 (OMR·study-lab·english 세 앱 공통 — 한 번 넣으면 자동 동기화) |
+| `hamboka.list.stars` | 📖 암기 리스트 별표(모름) `{v:1, ids:{cardId:1}, updatedAt}` — 로컬 전용, FSRS·포카·공부 시간과 무관(동기화 안 함) |
 
 ## 동기화 (`sync.js`)
 

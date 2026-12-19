@@ -2,6 +2,8 @@
  *  - 데이터: data/hamboka.json (클래스카드 '함보카 01' DAY 01~30 · 1,202카드)
  *  - FSRS-4.5 기반 간격 반복 스케줄러(목표 기억률 R=0.95, 시험일 역산·클램핑)
  *  - 6모드: 플래시카드 · 4지선다 · 예문 빈칸 · 받아쓰기/스펠링 · 깜빡이(+TTS) · 실전 모의시험
+ *  - 📖 암기 리스트(비퀴즈): 클래스카드식 세로 스크롤 리스트 · 모두 보기/뜻 가리기/영단어 가리기 · 전체/별표(모름)/미암기 필터
+ *    별표는 localStorage "hamboka.list.stars" 별도 키. 리스트 조작으로는 FSRS·포카 조각·공부 시간·시청권(RSA 영수증)이 오르지 않는다.
  *  - 투바투 포카 조각: study-lab 과 같은 오리진의 localStorage "study_lab_poca_v1" 공유 (v2 스키마)
  *    정답 누적 20개마다 조각 1개(ENG_STREAK_n), 확률 범규40·태현25·수빈20·연준10·휴닝카이5 → 시즌 1/2 선택
  *    총 10장(시즌 1 Perfect Storm + 시즌 2 7TH YEAR), 4조각=1장, 완성 카드 중복 4개 = ✨ 스페셜 업그레이드 / 🔁 교환
@@ -662,6 +664,7 @@
   const STUDY_LAB_URL = "https://junhojay0102.github.io/study-lab/";
   const MODE_NAMES = { flash: "플래시카드", quiz: "4지선다", cloze: "예문 빈칸", spell: "받아쓰기", blinker: "깜빡이", exam: "실전 모의시험" };
   const TYPE_NAMES = { en2ko: "4지선다 영→한", ko2en: "4지선다 한→영", cloze: "예문 빈칸", spell: "받아쓰기" };
+  const LIST_STAR_KEY = "hamboka.list.stars"; // 📖 암기 리스트 별표(모름) — omr_vocab_v1·poca·time 키와 분리
 
   /* =====================================================================
    * 4.5 공부 시간 트래킹 + 🎬 자컨 상영관(공부 보상 시청권) — study-lab 과 같은 study_lab_time_v1 공유
@@ -906,6 +909,35 @@
   function saveState() {
     try { localStorage.setItem(APP_KEY, JSON.stringify(App.state)); } catch (e) { /* 저장소 차단 */ }
   }
+
+  /* ── 📖 비퀴즈 암기 리스트 별표 저장소 (hamboka.list.stars) ──
+   *  · omr_vocab_v1(FSRS·진도) / study_lab_poca_v1 / study_lab_time_v1 / 시청권 영수증과 완전히 분리된 로컬 전용 키.
+   *  · 리스트에서 스크롤·탭(펼치기)·별표만 해서는 FSRS·포카 조각·공부 시간·시청권이 변하지 않는다. */
+  const ListStore = (function () {
+    const KEY = LIST_STAR_KEY;
+    function load() {
+      const ids = {};
+      try {
+        const raw = JSON.parse(localStorage.getItem(KEY) || "null");
+        const src = raw && raw.ids && typeof raw.ids === "object" ? raw.ids : {};
+        Object.keys(src).forEach(function (k) { if (src[k]) ids[k] = 1; });
+      } catch (e) { /* 손상된 값은 빈 별표로 */ }
+      return ids;
+    }
+    function save(ids) {
+      try { localStorage.setItem(KEY, JSON.stringify({ v: 1, ids: ids, updatedAt: Date.now() })); } catch (e) { /* 저장소 차단 */ }
+    }
+    function toggle(id) {
+      if (!id) return false;
+      const ids = load();
+      let on;
+      if (ids[id]) { delete ids[id]; on = false; } else { ids[id] = 1; on = true; }
+      save(ids);
+      return on;
+    }
+    function clear() { try { localStorage.removeItem(KEY); } catch (e) { /* */ } }
+    return { KEY: KEY, load: load, toggle: toggle, clear: clear };
+  })();
 
   /* ── 토스트 ── */
   let toastTimer = null;
@@ -1747,7 +1779,8 @@
           '<span class="small muted" style="margin-left:auto">2~3개 DAY 묶음 추천</span>' +
         '</div>' +
         '<ul class="day-list">' + dayRows + '</ul>' +
-        '<button class="btn ghost small block" style="margin-top:10px" data-act="openImport">＋ 새 단어장 가져오기 (텍스트/CSV)</button>' +
+        '<button class="btn ghost small block" style="margin-top:10px" data-act="openList">📖 암기 리스트로 훑어보기' + (cards.length ? ' — 선택 DAY ' + cards.length + '단어' : ' — 전체 DAY') + '</button>' +
+        '<button class="btn ghost small block" style="margin-top:8px" data-act="openImport">＋ 새 단어장 가져오기 (텍스트/CSV)</button>' +
       '</section>' +
 
       '<div class="footnote">' +
@@ -1757,6 +1790,129 @@
         '<a href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener" style="color:var(--acc-ink);font-weight:800">🃏 study-lab 포카 바인더</a> · ' +
         '<button class="link-btn" data-act="resetProgress">학습 기록 초기화</button>' +
       '</div>';
+  }
+
+  /* =====================================================================
+   * 11.5 📖 비퀴즈 암기 리스트 — 클래스카드식 세로 스크롤 리스트
+   *   · 읽기 전용 훑어보기 화면: 스크롤·행 탭(그 행만 펼치기)·별표만 한다.
+   *     noteAnswer/gradeCard 를 부르지 않고, App.ui.view 도 "list" 라서
+   *     TimeReward.studying()(session/exam/blinker) 에 포함되지 않는다
+   *     → 포카 조각 · 공부 시간 · 시청권(RSA 영수증) 이 오르지 않는다.
+   *   · 별표는 localStorage "hamboka.list.stars" 별도 키(omr_vocab_v1 과 분리).
+   * ===================================================================== */
+  function listUi() {
+    if (!App.ui.list) App.ui.list = { mask: "all", filter: "all", scope: null, revealed: {} };
+    return App.ui.list;
+  }
+  function listMeaningHTML(card) {
+    let m = String(card.meaning || card.core || "").trim();
+    m = m.replace(/^(\[[^\]]+\]\s*)+/, ""); // 맨 앞 품사 태그는 단어 옆 칩으로 따로 표시
+    const html = esc(m).replace(/\[([^\]]+)\]/g, ' <span class="lv-pos mini">$1</span>');
+    return html || esc(card.core || "");
+  }
+  function listRowHTML(c, L, stars, mask, ttsOn) {
+    const id = esc(c.id);
+    const starOn = !!stars[c.id];
+    const revealed = mask !== "all" && !!L.revealed[c.id];
+    const hideWord = mask === "word" && !revealed;
+    const hideMean = mask === "meaning" && !revealed;
+    const wordHTML = hideWord
+      ? '<span class="lv-word lv-hidden">탭해서 영단어 보기</span>'
+      : '<span class="lv-top"><b class="lv-word">' + esc(c.word) + '</b>' + (c.pos ? '<span class="lv-pos">' + esc(c.pos) + '</span>' : '') + '</span>';
+    const meanHTML = hideMean
+      ? '<span class="lv-mean lv-hidden">탭해서 뜻 보기</span>'
+      : '<span class="lv-mean">' + listMeaningHTML(c) + '</span>';
+    const tapLabel = esc(c.word) + (hideWord ? " — 탭해서 영단어 펼치기" : hideMean ? " — 탭해서 뜻 펼치기" : " — 탭해서 다시 가리기");
+    const tapOpen = mask !== "all"
+      ? '<button type="button" class="lv-tap" data-act="listRow" data-id="' + id + '" aria-label="' + tapLabel + '">'
+      : '<div class="lv-tap">';
+    const tapClose = mask !== "all" ? '</button>' : '</div>';
+    const speakBtn = (ttsOn && !hideWord)
+      ? '<button type="button" class="lv-speak" data-act="listSpeak" data-id="' + id + '" aria-label="' + esc(c.word) + ' 발음 듣기">🔊</button>'
+      : '';
+    return '<li class="lv-row' + (revealed ? ' revealed' : '') + (hideWord || hideMean ? ' is-masked' : '') + '">' +
+      '<button type="button" class="lv-star' + (starOn ? ' on' : '') + '" data-act="listStar" data-id="' + id + '" aria-pressed="' + (starOn ? 'true' : 'false') + '" aria-label="' + esc(c.word) + ' 별표(모름)">' + (starOn ? '★' : '☆') + '</button>' +
+      tapOpen + wordHTML + meanHTML + tapClose +
+      speakBtn +
+      '</li>';
+  }
+  function viewList() {
+    const L = listUi();
+    const now = Date.now();
+    const examRef = examRefAt(now);
+    const sel = selectedSets();
+    const scope = (L.scope === "all" || !sel.length) ? "all" : "selected";
+    const scopeSets = scope === "selected" ? sel : App.sets;
+    const filter = (L.filter === "star" || L.filter === "unmastered") ? L.filter : "all";
+    const mask = (L.mask === "meaning" || L.mask === "word") ? L.mask : "all";
+    const stars = ListStore.load();
+    const ttsOn = ttsAvailable();
+
+    let totalScope = 0, shown = 0;
+    const groups = [];
+    scopeSets.forEach(function (s) {
+      const all = s.cards || [];
+      totalScope += all.length;
+      const kept = [];
+      all.forEach(function (c) {
+        if (filter === "star" && !stars[c.id]) return;
+        if (filter === "unmastered" && Plan.status(App.state.cards[c.id] || {}, now, examRef) === "mastered") return;
+        kept.push(c);
+      });
+      shown += kept.length;
+      if (kept.length) groups.push({ set: s, cards: kept });
+    });
+
+    const countHTML = filter === "all"
+      ? '<b>' + shown + '</b>단어'
+      : '<b>' + shown + '</b> / ' + totalScope + '단어';
+
+    let hint;
+    if (mask === "meaning") hint = "뜻을 가렸어요 — 행을 탭하면 그 단어의 뜻만 펼쳐져요";
+    else if (mask === "word") hint = "영단어를 가렸어요 — 행을 탭하면 그 단어의 영단어만 펼쳐져요";
+    else hint = "☆ 별표(모름)는 이 기기에만 저장 · 리스트에서는 포카 조각·FSRS·시청권이 오르지 않아요";
+
+    let body = "";
+    if (!shown) {
+      let msg;
+      if (filter === "star") msg = "☆ 별표(모름)한 단어가 아직 없어요.<br>단어 왼쪽 <b>☆</b>를 누르면 여기에 모여요.";
+      else if (filter === "unmastered") msg = "🎉 이 범위는 모두 95%+ 완전암기 상태예요.<br>퀴즈를 다시 틀리면 미암기로 돌아와요.";
+      else msg = "표시할 단어가 없어요.";
+      body = '<div class="card"><div class="empty">' + msg + '</div></div>';
+    } else {
+      body = groups.map(function (g) {
+        const label = g.set.custom ? esc(g.set.name) : ("DAY " + pad2(g.set.day));
+        return '<h3 class="lv-day"><b>' + label + '</b><span class="lv-day-sub">' + esc(g.set.name || "") + '</span><span>' + g.cards.length + '단어</span></h3>' +
+          '<ul class="lv-list">' + g.cards.map(function (c) { return listRowHTML(c, L, stars, mask, ttsOn); }).join("") + '</ul>';
+      }).join("");
+    }
+
+    return '' +
+      '<div class="lv-bar" role="region" aria-label="암기 리스트 조작">' +
+        '<div class="lv-head">' +
+          '<div class="lv-title">📖 암기 리스트 <span class="lv-count">' + countHTML + '</span></div>' +
+          '<button type="button" class="btn primary small lv-quiz" data-act="listQuiz">🎯 퀴즈로 확인</button>' +
+        '</div>' +
+        '<div class="lv-seg" role="group" aria-label="보기·가리기">' +
+          '<button type="button" class="' + (mask === "all" ? "on" : "") + '" data-act="listMask" data-mask="all" aria-pressed="' + (mask === "all") + '">모두 보기</button>' +
+          '<button type="button" class="' + (mask === "meaning" ? "on" : "") + '" data-act="listMask" data-mask="meaning" aria-pressed="' + (mask === "meaning") + '">뜻 가리기</button>' +
+          '<button type="button" class="' + (mask === "word" ? "on" : "") + '" data-act="listMask" data-mask="word" aria-pressed="' + (mask === "word") + '">영단어 가리기</button>' +
+        '</div>' +
+        '<div class="lv-groups">' +
+          '<div class="chips" role="group" aria-label="범위">' +
+            '<button type="button" class="chip' + (scope === "selected" ? " on" : "") + '" data-act="listScope" data-scope="selected" ' + (sel.length ? '' : 'disabled ') + 'aria-pressed="' + (scope === "selected") + '">선택 DAY' + (sel.length ? ' (' + sel.length + ')' : '') + '</button>' +
+            '<button type="button" class="chip' + (scope === "all" ? " on" : "") + '" data-act="listScope" data-scope="all" aria-pressed="' + (scope === "all") + '">전체 DAY (' + App.sets.length + ')</button>' +
+          '</div>' +
+          '<div class="chips" role="group" aria-label="필터">' +
+            '<button type="button" class="chip' + (filter === "all" ? " on" : "") + '" data-act="listFilter" data-filter="all" aria-pressed="' + (filter === "all") + '">전체</button>' +
+            '<button type="button" class="chip' + (filter === "star" ? " on" : "") + '" data-act="listFilter" data-filter="star" aria-pressed="' + (filter === "star") + '">★ 별표</button>' +
+            '<button type="button" class="chip' + (filter === "unmastered" ? " on" : "") + '" data-act="listFilter" data-filter="unmastered" aria-pressed="' + (filter === "unmastered") + '">미암기</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="lv-hint" aria-live="polite">' + hint + '</div>' +
+      '</div>' +
+      body +
+      '<div class="footnote">📖 암기 리스트는 훑어보기 전용(비퀴즈) — 별표·펼치기로는 포카 조각·FSRS·공부 시간·시청권이 오르지 않아요.<br>퀴즈는 <b>🎯 퀴즈로 확인</b> 또는 <b>학습</b> 탭에서 시작해요.</div>';
   }
 
   function viewLearnMenu() {
@@ -1772,6 +1928,7 @@
       '<section class="card">' +
         '<div class="card-head"><h2>🎯 학습 모드 6종</h2><span class="badge">' + sel.length + '세트 · ' + cards.length + '단어</span></div>' +
         '<p class="small muted" style="margin:0 0 10px">선택한 DAY 묶음 기준으로 시작해요. 퀴즈 정답은 포카 조각(20개당 1개)과 FSRS에 반영돼요.</p>' +
+        '<button class="btn ghost small block" style="margin-bottom:10px" data-act="openList">📖 암기 리스트로 훑어보기 (비퀴즈 · 보상 없음)</button>' +
         '<div class="mode-grid">' +
           '<button class="mode-card" data-act="startMode" data-mode="flash"><span class="mi">🃏</span><b>플래시카드</b><span>탭·스와이프 · 모름/어려움/알음/쉬움 → FSRS 즉시 반영</span></button>' +
           '<button class="mode-card" data-act="startMode" data-mode="quiz"><span class="mi">🎯</span><b>4지선다</b><span>영↔한 전환 · 예문 힌트 · 오답 즉시 해설</span></button>' +
@@ -2188,6 +2345,7 @@
     el.className = "nav";
     el.innerHTML = '<div class="nav-in">' +
       '<button class="' + (tab === "home" ? "on" : "") + '" data-act="tab" data-tab="home" aria-label="계획"><span class="ni">🗓️</span>계획</button>' +
+      '<button class="' + (tab === "list" ? "on" : "") + '" data-act="tab" data-tab="list" aria-label="암기 리스트"><span class="ni">📖</span>암기</button>' +
       '<button class="' + (tab === "learn" ? "on" : "") + '" data-act="tab" data-tab="learn" aria-label="학습"><span class="ni">🎯</span>학습</button>' +
       '<button class="' + (tab === "exam" ? "on" : "") + '" data-act="tab" data-tab="exam" aria-label="모의시험"><span class="ni">📝</span>모의시험</button>' +
       '</div>';
@@ -2227,6 +2385,7 @@
     let html = "";
     switch (App.ui.view) {
       case "home": html = viewHome(); break;
+      case "list": html = viewList(); break;
       case "learnMenu": html = viewLearnMenu(); break;
       case "session": html = viewSession(); break;
       case "examSetup": html = viewExamSetup(); break;
@@ -2269,6 +2428,7 @@
     App.ui.award = null; App.ui.awardQueue = [];
     App.ui.tab = tab;
     if (tab === "home") { App.ui.view = "home"; App.ui.session = null; App.ui.exam = null; }
+    else if (tab === "list") { App.ui.view = "list"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
     else if (tab === "learn") { App.ui.view = "learnMenu"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
     else { App.ui.view = "examSetup"; App.ui.exam = null; App.ui.session = null; App.ui.blinker = null; }
     render();
@@ -2304,7 +2464,7 @@
   }
   function resetProgress() {
     let ok = false;
-    try { ok = window.confirm("이 브라우저의 함보카 학습 기록(진도·FSRS·시험일·가져온 단어장·포카 진행)을 모두 지울까요? 포카 바인더(study_lab_poca_v1)는 그대로 남아요."); } catch (e) { ok = false; }
+    try { ok = window.confirm("이 브라우저의 함보카 학습 기록(진도·FSRS·시험일·가져온 단어장·포카 진행·암기 리스트 별표)을 모두 지울까요? 포카 바인더(study_lab_poca_v1)는 그대로 남아요."); } catch (e) { ok = false; }
     if (!ok) return;
     const now = Date.now();
     App.state = defaultState();
@@ -2312,7 +2472,9 @@
     App.state.resetAt = now;
     App.state.updatedAt = now;
     saveState();
+    ListStore.clear();
     App.ui.session = null; App.ui.exam = null; App.ui.blinker = null;
+    App.ui.list = null;
     App.ui.view = "home"; App.ui.tab = "home";
     rebuildIndex();
     render();
@@ -2330,6 +2492,45 @@
       case "selectNone": App.state.selected = []; saveState(); render(); return;
       case "startPlan": startPlan(); return;
       case "startMode": startMode(ds.mode); return;
+      case "openList": goTab("list"); return;
+      case "listMask": {
+        const L = listUi();
+        const m = (ds.mask === "meaning" || ds.mask === "word") ? ds.mask : "all";
+        if (L.mask !== m) { L.mask = m; L.revealed = {}; }
+        render(); return;
+      }
+      case "listFilter": {
+        const L = listUi();
+        L.filter = (ds.filter === "star" || ds.filter === "unmastered") ? ds.filter : "all";
+        if (App.ui.view !== "list") goTab("list"); else render();
+        return;
+      }
+      case "listScope": {
+        const L = listUi();
+        L.scope = ds.scope === "all" ? "all" : "selected";
+        render(); return;
+      }
+      case "listRow": {
+        const L = listUi();
+        if (L.mask !== "meaning" && L.mask !== "word") return;
+        if (L.revealed[ds.id]) delete L.revealed[ds.id]; else L.revealed[ds.id] = 1;
+        render(); return;
+      }
+      case "listStar": {
+        if (!ds.id) return;
+        const on = ListStore.toggle(ds.id);
+        toast(on ? "★ 별표(모름)로 표시했어요" : "☆ 별표를 뺐어요");
+        render(); return;
+      }
+      case "listSpeak": {
+        const c = App.cardMap[ds.id] || null;
+        if (c) { try { speak(c.word, "en-US", 0.9); } catch (e) { /* TTS 미지원/차단 → 조용히 무시 */ } }
+        return;
+      }
+      case "listQuiz": {
+        if (!selectedCards().length) { toast("계획 탭에서 DAY를 먼저 체크하면 그 DAY로 퀴즈를 시작해요."); return; }
+        startMode("quiz"); return;
+      }
       case "exitSession": exitSession(); return;
       case "flipCard": {
         const s = App.ui.session;
@@ -2495,6 +2696,14 @@
     document.addEventListener("touchstart", onTouchStart, { passive: true });
     document.addEventListener("touchmove", onTouchMove, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: false });
+    window.addEventListener("resize", measureTopbar);
+  }
+  /* 상단 고정 바(.topbar) 높이를 CSS 변수 --topbar-h 로 — 암기 리스트의 sticky 컨트롤 바가 바로 아래에 붙는다 */
+  function measureTopbar() {
+    try {
+      const tb = document.querySelector(".topbar");
+      if (tb) document.documentElement.style.setProperty("--topbar-h", Math.round(tb.getBoundingClientRect().height) + "px");
+    } catch (e) { /* */ }
   }
 
   /* =====================================================================
@@ -2524,6 +2733,7 @@
   function init() {
     App.state = loadState();
     bindEvents();
+    measureTopbar();
     render();
     initData();
   }
