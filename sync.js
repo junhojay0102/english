@@ -1,6 +1,6 @@
 /*! progress sync helper (sync.js) — study-lab · english(함보카) 공용
- *  - 공개 읽기: https://junhojay0102.github.io/study-lab/data/progress.json (토큰 불필요 · cache: no-store)
- *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json
+ *  - 공개 읽기: https://junhojay0102.github.io/study-lab/data/progress.json (gh-pages 브랜치 · 토큰 불필요 · cache: no-store)
+ *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json (branch: gh-pages — Pages 공개 URL 과 같은 브랜치)
  *      토큰은 localStorage 'omr.v1.pat' (OMR 체크판과 같은 키 — 같은 오리진에서 한 번만 넣으면 세 앱 공통)
  *  - 병합 규칙(진행도 유실 없음):
  *      poca      : 카드 조각/여분 중복 최댓값 · special OR · awardedQuestions·history 합집합
@@ -268,7 +268,7 @@
 
   /* ── GitHub Contents API ── */
   async function apiGet(token) {
-    var res = await fetch(CFG.apiUrl + "?t=" + Date.now(), {
+    var res = await fetch(CFG.apiUrl + "?ref=" + encodeURIComponent(CFG.branch) + "&t=" + Date.now(), {
       method: "GET",
       headers: authHeaders(token),
       cache: "no-store"
@@ -283,7 +283,8 @@
   async function apiPut(token, doc, sha) {
     var body = {
       message: "sync: progress " + new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC",
-      content: b64Encode(JSON.stringify(doc, null, 2) + "\n")
+      content: b64Encode(JSON.stringify(doc, null, 2) + "\n"),
+      branch: CFG.branch
     };
     if (sha) body.sha = sha;
     var res = await fetch(CFG.apiUrl, {
@@ -579,6 +580,7 @@
   var CFG = {
     owner: "junhojay0102",
     repo: "study-lab",
+    branch: "gh-pages",
     path: "data/progress.json",
     rawUrl: "https://junhojay0102.github.io/study-lab/data/progress.json",
     apiUrl: "https://api.github.com/repos/junhojay0102/study-lab/contents/data/progress.json",
