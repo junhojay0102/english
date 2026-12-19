@@ -752,6 +752,7 @@
       p.set("study", String(Math.floor(st.total_seconds)));
       p.set("bucket", String(Math.floor(st.bucket_seconds)));
       p.set("seq", String(st.reset_seq));
+      p.set("from", "vocab"); // 상영관 '← 돌아가기'가 함보카로 돌아오도록 (오라클 서버 화이트리스트 키)
       return REWARD_URL + "?" + p.toString();
     }
     function fmtStudy(sec) {
