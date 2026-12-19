@@ -108,6 +108,9 @@
       return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate &&
         !v.poca.streak && !v.stats.answered && !v.stats.correct && !v.resetAt;
     }
+    if (k === K.reward) {
+      return !Core.normalizeReward(val);
+    }
     return false;
   }
 
@@ -118,13 +121,14 @@
       sci: readJson(K.sci),
       kor: readJson(K.kor),
       vocab: readJson(K.vocab),
+      reward: readJson(K.reward),
       ts: { science: S.meta.science, korean: S.meta.korean, vocab: S.meta.vocab }
     };
   }
 
   function takeSnapshots() {
     S.snapshots = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab].forEach(function (k) {
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward].forEach(function (k) {
       var r = readRaw(k);
       S.snapshots[k] = r == null ? null : r;
     });
@@ -144,11 +148,20 @@
     desired[K.sci] = doc.study_lab.science;
     desired[K.kor] = doc.study_lab.korean;
     desired[K.vocab] = Core.vocabForStorage(doc.vocab);
+    desired[K.reward] = doc.reward || null;
 
     var changed = [];
     Object.keys(desired).forEach(function (k) {
       var val = desired[k];
       var curRaw = readRaw(k);
+      if (val == null) {
+        if (k === K.reward && curRaw != null) {
+          removeRaw(k);
+          S.snapshots[k] = null;
+          changed.push(k);
+        }
+        return;
+      }
       if (curRaw == null) {
         if (localIsEmpty(k, val)) return;
       } else {
@@ -383,7 +396,7 @@
         any = true;
       }
     });
-    [K.poca, K.time].forEach(function (k) {
+    [K.poca, K.time, K.reward].forEach(function (k) {
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
@@ -405,7 +418,7 @@
       if (readToken()) schedulePush(0); else setStatus("readonly");
       return;
     }
-    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab];
+    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward];
     if (tracked.indexOf(e.key) === -1) return;
     S.snapshots[e.key] = e.newValue;
     dispatchApplied([e.key]);
@@ -593,7 +606,8 @@
       time: "study_lab_time_v1",
       sci: "study_lab_study_science_v1",
       kor: "study_lab_study_korean_v1",
-      vocab: "omr_vocab_v1"
+      vocab: "omr_vocab_v1",
+      reward: "study_lab_reward_receipt_v1"
     },
     debounceMs: 1500,
     pollMs: 1000
@@ -719,6 +733,31 @@
       last_active: Math.max(A.last_active, B.last_active),
       updated_at: Math.max(A.updated_at, B.updated_at)
     };
+  }
+
+  /* ── 🔐 reward (오라클 서명 영수증 미러 · 표시용) ── */
+  function normalizeReward(raw) {
+    if (!isObj(raw)) return null;
+    var rc = isObj(raw.receipt) ? raw.receipt : raw;
+    if (!isObj(rc.payload) || typeof rc.signature !== "string" || !rc.signature) return null;
+    var p = clone(rc.payload);
+    return {
+      v: 1,
+      seq: Math.max(0, Math.floor(num(p.seq))),
+      receipt: { payload: p, signature: str(rc.signature) },
+      verified: raw.verified === true,
+      verified_at: Math.max(0, Math.floor(num(raw.verified_at))),
+      fingerprint: str(raw.fingerprint),
+      error: str(raw.error)
+    };
+  }
+  function mergeReward(a, b) {
+    var A = normalizeReward(a), B = normalizeReward(b);
+    if (!A) return B;
+    if (!B) return A;
+    if (A.seq !== B.seq) return A.seq > B.seq ? A : B;
+    if (!!A.verified !== !!B.verified) return A.verified ? A : B;
+    return (B.verified_at || 0) > (A.verified_at || 0) ? B : A;
   }
 
   /* ── study_lab (science · korean) ── */
@@ -923,7 +962,8 @@
         korean: normalizeKor(null),
         updated_at: { science: 0, korean: 0 }
       },
-      vocab: Object.assign(defaultVocab(), { updatedAt: 0 })
+      vocab: Object.assign(defaultVocab(), { updatedAt: 0 }),
+      reward: null
     };
   }
   function normalizeDoc(raw) {
@@ -942,7 +982,8 @@
         korean: normalizeKor(sl.korean),
         updated_at: { science: num(ts.science), korean: num(ts.korean) }
       },
-      vocab: v
+      vocab: v,
+      reward: normalizeReward(r.reward)
     };
   }
   /* local: { poca, time, sci, kor, vocab, ts:{science,korean,vocab} } */
@@ -970,7 +1011,8 @@
         korean: kor,
         updated_at: { science: Math.max(sciLocalTs, sciRemoteTs), korean: Math.max(korLocalTs, korRemoteTs) }
       },
-      vocab: vocab
+      vocab: vocab,
+      reward: mergeReward(ls.reward, R.reward)
     };
   }
   function dataOfDoc(doc) {
@@ -979,7 +1021,8 @@
       poca: d.poca,
       time: d.time,
       study_lab: { science: d.study_lab.science, korean: d.study_lab.korean },
-      vocab: vocabForStorage(d.vocab)
+      vocab: vocabForStorage(d.vocab),
+      reward: d.reward
     };
   }
   function dataOfLocal(local) {
@@ -988,7 +1031,8 @@
       poca: normalizePoca(l.poca),
       time: normalizeTime(l.time),
       study_lab: { science: normalizeSci(l.sci), korean: normalizeKor(l.kor) },
-      vocab: normalizeVocab(l.vocab)
+      vocab: normalizeVocab(l.vocab),
+      reward: normalizeReward(l.reward)
     };
   }
 
@@ -1002,6 +1046,7 @@
     mergeSci: mergeSci, mergeKor: mergeKor, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
     defaultVocab: defaultVocab, normalizeVocab: normalizeVocab, vocabForStorage: vocabForStorage,
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
+    normalizeReward: normalizeReward, mergeReward: mergeReward,
     emptyDoc: emptyDoc, normalizeDoc: normalizeDoc, mergeDocs: mergeDocs, dataOfDoc: dataOfDoc, dataOfLocal: dataOfLocal
   };
 });

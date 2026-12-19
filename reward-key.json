@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "alg": "RS256",
+  "kty": "RSA",
+  "bits": 2048,
+  "verify_algorithm": "RSA-PKCS1v15-SHA256",
+  "fingerprint_sha256": "3b48f667f52f0c5879ac734dd2890da929e845dbcd8bfe05494677aa93cd8bd1",
+  "fingerprint_short": "3b48f667…93cd8bd1",
+  "created_at": "2026-12-19T22:55:17+09:00",
+  "canonical": "키 정렬(sort_keys) · 공백 없는 JSON · UTF-8",
+  "pem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzYrgWkWo0ySGTNHn6/ZD\npgVV38ZfiYHrFySMO+d8LoltRGT9F+xuvBSv6quljQmmWYP69+Jxm4lvjHi3iHUF\n9fzIhp5LDJZ403X1nuWp6I0bWxjfLNWvjjlmOJWrsYcpxkVswNV/kO17IkUQh0qj\ntCPp3KPHR4k663mlb9gZuzxj8Yuij1NlX8oZjppXhWRIEvc2wvI4ZHTi8v92AI0o\ncRj7xHofHGFkb9I9IgKWScEF9cvSvWqxgosoBpPGg/xNWgFVbbcPP8WyjiR73bmE\nd10FG10OUs2QSiLyX2V/3aUPKG/7aPjibqwTMkzTpUUHGtimphEtZrKODTOJp18T\nLwIDAQAB\n-----END PUBLIC KEY-----\n",
+  "jwk": {
+    "alg": "RS256",
+    "e": "AQAB",
+    "ext": true,
+    "key_ops": [
+      "verify"
+    ],
+    "kty": "RSA",
+    "n": "zYrgWkWo0ySGTNHn6_ZDpgVV38ZfiYHrFySMO-d8LoltRGT9F-xuvBSv6quljQmmWYP69-Jxm4lvjHi3iHUF9fzIhp5LDJZ403X1nuWp6I0bWxjfLNWvjjlmOJWrsYcpxkVswNV_kO17IkUQh0qjtCPp3KPHR4k663mlb9gZuzxj8Yuij1NlX8oZjppXhWRIEvc2wvI4ZHTi8v92AI0ocRj7xHofHGFkb9I9IgKWScEF9cvSvWqxgosoBpPGg_xNWgFVbbcPP8WyjiR73bmEd10FG10OUs2QSiLyX2V_3aUPKG_7aPjibqwTMkzTpUUHGtimphEtZrKODTOJp18TLw",
+    "use": "sig"
+  },
+  "note": "오라클 study-gate(151.145.74.100:5000) 보상 영수증 공개키입니다. 비밀키는 오라클 서버에만 있습니다. 이 파일에는 공개 정보만 들어 있습니다."
+}

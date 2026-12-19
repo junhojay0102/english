@@ -774,6 +774,96 @@
     };
   })();
 
+  /* ── 🔐 오라클 RSA-2048 보상 영수증 미러 (study-lab reward.js 와 같은 localStorage 키를 공유) ──
+   *  · 상영관에서 돌아올 때 URL 해시(#reward_receipt=…)로 오라클 서명 영수증을 받아 저장하고,
+   *    공개키(reward-key.json)로 브라우저에서 검증한다(https 보안 컨텍스트 → crypto.subtle 사용 가능).
+   *  · 표시용 미러일 뿐이고, 실제 보상은 오라클 서버 원장 + 서명 영수증만 권위있다.
+   * ─────────────────────────────────────────────────────────────────────────── */
+  const RECEIPT_KEY = "study_lab_reward_receipt_v1";
+  const REWARD_KEY_URL = "reward-key.json";
+  const RewardReceipt = (function () {
+    function b64ToBytes(b64) {
+      let s = String(b64 || "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      while (s.length % 4) s += "=";
+      const bin = atob(s), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+    function utf8Bytes(str) {
+      if (window.TextEncoder) return new TextEncoder().encode(str);
+      const escs = unescape(encodeURIComponent(str)), out = new Uint8Array(escs.length);
+      for (let i = 0; i < escs.length; i++) out[i] = escs.charCodeAt(i);
+      return out;
+    }
+    function canonicalJson(v) {
+      if (v === null || typeof v !== "object") return JSON.stringify(v);
+      if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+      return "{" + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ":" + canonicalJson(v[k]); }).join(",") + "}";
+    }
+    function normalize(raw) {
+      if (!raw || typeof raw !== "object") return null;
+      const rc = raw.receipt && typeof raw.receipt === "object" ? raw.receipt : raw;
+      const p = rc.payload && typeof rc.payload === "object" ? rc.payload : null;
+      if (!p || typeof rc.signature !== "string" || !rc.signature) return null;
+      return {
+        v: 1, seq: Math.max(0, Math.floor(Number(p.seq) || 0)),
+        receipt: { payload: p, signature: rc.signature },
+        verified: raw.verified === true, verified_at: Math.max(0, Math.floor(Number(raw.verified_at) || 0)),
+        fingerprint: String(raw.fingerprint || ""), error: String(raw.error || "")
+      };
+    }
+    function load() {
+      try { return normalize(JSON.parse(localStorage.getItem(RECEIPT_KEY) || "null")); } catch (e) { return null; }
+    }
+    function save(v) { try { if (v) localStorage.setItem(RECEIPT_KEY, JSON.stringify(v)); } catch (e) { /* 저장소 차단 */ } }
+    function verify(rcpt) {
+      return new Promise(function (resolve) {
+        try {
+          if (!(window.crypto && window.crypto.subtle && window.crypto.subtle.verify)) { resolve({ ok: false, why: "no_webcrypto", fingerprint: "" }); return; }
+          fetch(REWARD_KEY_URL + "?t=" + Date.now(), { cache: "no-store" }).then(function (res) {
+            if (!res.ok) throw new Error("no_key");
+            return res.json();
+          }).then(function (keyJson) {
+            const pem = String((keyJson || {}).pem || "");
+            const der = b64ToBytes(pem.replace(/-----[^-]+-----/g, ""));
+            return crypto.subtle.importKey("spki", der.buffer, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]).then(function (key) {
+              return crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64ToBytes(rcpt.receipt.signature), utf8Bytes(canonicalJson(rcpt.receipt.payload))).then(function (ok) {
+                resolve({ ok: !!ok, why: ok ? "" : "signature_mismatch", fingerprint: String((keyJson || {}).fingerprint_sha256 || "") });
+              });
+            });
+          }).catch(function (e) { resolve({ ok: false, why: (e && e.message) || "verify_error", fingerprint: "" }); });
+        } catch (e) { resolve({ ok: false, why: "verify_error", fingerprint: "" }); }
+      });
+    }
+    function handleHash() {
+      const h = String(location.hash || "").replace(/^#/, "");
+      if (!h || h.indexOf("reward_receipt=") === -1) return false;
+      let val = "";
+      h.split("&").forEach(function (part) { if (part.indexOf("reward_receipt=") === 0) val = part.slice("reward_receipt=".length); });
+      if (!val) return false;
+      try {
+        const obj = JSON.parse(new TextDecoder().decode(b64ToBytes(val)));
+        const st0 = normalize({ seq: obj && obj.payload ? obj.payload.seq : 0, receipt: obj, verified: false, verified_at: Date.now(), fingerprint: "" });
+        if (st0) {
+          save(st0);
+          verify(st0).then(function (r) {
+            const cur = load();
+            if (!cur || cur.seq !== st0.seq || cur.receipt.signature !== st0.receipt.signature) return;
+            cur.verified = !!r.ok; cur.verified_at = Date.now(); cur.fingerprint = r.fingerprint || "";
+            cur.error = r.ok ? "" : (r.why || "invalid");
+            save(cur);
+            try { window.dispatchEvent(new CustomEvent("rewardreceipt:updated", { detail: { verified: cur.verified, seq: cur.seq } })); } catch (e) { /* */ }
+            try { if (typeof renderPocaStrip === "function") renderPocaStrip(); } catch (e) { /* */ }
+          });
+        }
+      } catch (e) { /* 잘못된 해시는 무시 */ }
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* */ }
+      return true;
+    }
+    return { KEY: RECEIPT_KEY, handleHash: handleHash, load: load };
+  })();
+  try { RewardReceipt.handleHash(); } catch (e) { /* */ }
+
   const App = {
     data: null, loadError: null,
     sets: [], cardMap: {}, allCards: [],
@@ -914,7 +1004,13 @@
       '<span class="ps-count">' + streak + '/' + Poca.PIECE_EVERY + '</span>' +
       '<span class="ps-bar" aria-hidden="true"><i style="width:' + pct + '%"></i></span>' +
       '<a class="ps-binder" href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener">바인더 ' + sum.completed + '장' + (sum.special ? ' ★' + sum.special : '') + ' →</a>' +
-      '<a class="ps-reward" href="' + TimeReward.rewardLinkURL(sum.completed) + '" aria-label="시크릿 자컨 상영관 열기 — 영상 시청권 ' + tin.balance + '장">🎬 영상 시청권 ' + tin.balance + '장 · 상영관 →</a>';
+      '<a class="ps-reward" href="' + TimeReward.rewardLinkURL(sum.completed) + '" aria-label="시크릿 자컨 상영관 열기 — 영상 시청권 ' + tin.balance + '장">🎬 영상 시청권 ' + tin.balance + '장 · 상영관 →</a>' +
+      (function () {
+        const rc = RewardReceipt.load();
+        if (rc && rc.receipt && rc.verified) return '<span class="ps-signed">🔐 오라클 서명 검증됨 · 영수증 #' + rc.seq + '</span>';
+        if (rc && rc.receipt && rc.verified === false) return '<span class="ps-signed bad">⚠️ 영수증 서명 불일치 — 보상 미반영</span>';
+        return '';
+      })();
   }
   function awardModalHTML(a) {
     const card = Poca.cardById(a.card) || Poca.cardOf(a.member, a.season || "s1") || Poca.memberById(a.member);
