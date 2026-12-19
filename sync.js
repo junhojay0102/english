@@ -1,0 +1,984 @@
+/*! progress sync helper (sync.js) — study-lab · english(함보카) 공용
+ *  - 공개 읽기: https://junhojay0102.github.io/study-lab/data/progress.json (토큰 불필요 · cache: no-store)
+ *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json
+ *      토큰은 localStorage 'omr.v1.pat' (OMR 체크판과 같은 키 — 같은 오리진에서 한 번만 넣으면 세 앱 공통)
+ *  - 병합 규칙(진행도 유실 없음):
+ *      poca      : 카드 조각/여분 중복 최댓값 · special OR · awardedQuestions·history 합집합
+ *      time      : total_seconds 최댓값 · reset_seq/spent_seq 최댓값 · bucket_seconds 는 reset_seq 높은 쪽 우선
+ *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
+ *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
+ *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
+ *  - 409 Conflict: 원격을 다시 읽고 재병합 후 1회 재시도
+ *  - 토큰은 절대 파일/로그/화면에 노출하지 않는다 (모달에는 '저장됨/없음'만 표시)
+ */
+(function (root, factory) {
+  "use strict";
+
+  var Core = factory();
+  if (typeof module !== "undefined" && module.exports) module.exports = Core;
+  root.ProgressSyncCore = Core;
+
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+
+  /* =====================================================================
+   * 런타임 — 브라우저 전용
+   * ===================================================================== */
+  var CFG = Core.CFG;
+  var K = CFG.keys;
+  var STATUS_TEXT = {
+    readonly: "👀 읽기 전용",
+    syncing: "☁ 확인 중",
+    saving: "⏳ 저장 중",
+    synced: "☁ 동기화됨",
+    error: "⚠️ 동기화 오류"
+  };
+
+  var S = {
+    status: "readonly",
+    meta: { science: 0, korean: 0, vocab: 0 },
+    snapshots: {},
+    dirty: false,
+    pushTimer: null,
+    pushing: false,
+    pulling: false,
+    lastSyncedAt: 0,
+    lastError: "",
+    chip: null,
+    modal: null
+  };
+
+  function readRaw(k) {
+    try { return localStorage.getItem(k); } catch (e) { return null; }
+  }
+  function writeRaw(k, raw) {
+    try { localStorage.setItem(k, raw); return true; } catch (e) { return false; }
+  }
+  function removeRaw(k) {
+    try { localStorage.removeItem(k); } catch (e) { /* */ }
+  }
+  function readJson(k) {
+    var raw = readRaw(k);
+    if (raw == null) return null;
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+  function readToken() {
+    var t = readRaw(CFG.patKey);
+    return t && String(t).trim() ? String(t).trim() : null;
+  }
+  function loadMeta() {
+    var m = readJson(CFG.metaKey);
+    S.meta = {
+      science: Core.num(m && m.science),
+      korean: Core.num(m && m.korean),
+      vocab: Core.num(m && m.vocab)
+    };
+  }
+  function saveMeta() {
+    writeRaw(CFG.metaKey, JSON.stringify(S.meta));
+  }
+  function hasAnyKeys(o) {
+    if (!Core.isObj(o)) return false;
+    for (var i = 0; i < arguments.length; i++) {
+      var m = arguments[i];
+      if (Core.isObj(m) && Object.keys(m).length) return true;
+    }
+    return false;
+  }
+  function localIsEmpty(k, val) {
+    if (k === K.poca) {
+      var st = Core.normalizePoca(val);
+      return Object.keys(st.awardedQuestions).length === 0 && st.history.length === 0 &&
+        Object.keys(st.pieces).every(function (id) { return !st.pieces[id] && !st.dup[id]; });
+    }
+    if (k === K.time) {
+      var t = Core.normalizeTime(val);
+      return !t.total_seconds && !t.reset_seq && !t.spent_seq && !t.bucket_seconds;
+    }
+    if (k === K.sci) {
+      var s = Core.normalizeSci(val);
+      return !hasAnyKeys(s.answers, s.hints, s.explains);
+    }
+    if (k === K.kor) {
+      var ko = Core.normalizeKor(val);
+      return !hasAnyKeys(ko.choice, ko.hints, ko.explains, ko.essays, ko.grades, ko.memos, ko.highlights);
+    }
+    if (k === K.vocab) {
+      var v = Core.normalizeVocab(val);
+      return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate &&
+        !v.poca.streak && !v.stats.answered && !v.stats.correct;
+    }
+    return false;
+  }
+
+  function readLocal() {
+    return {
+      poca: readJson(K.poca),
+      time: readJson(K.time),
+      sci: readJson(K.sci),
+      kor: readJson(K.kor),
+      vocab: readJson(K.vocab),
+      ts: { science: S.meta.science, korean: S.meta.korean, vocab: S.meta.vocab }
+    };
+  }
+
+  function takeSnapshots() {
+    S.snapshots = {};
+    [K.poca, K.time, K.sci, K.kor, K.vocab].forEach(function (k) {
+      var r = readRaw(k);
+      S.snapshots[k] = r == null ? null : r;
+    });
+  }
+
+  function dispatchApplied(keys) {
+    try {
+      window.dispatchEvent(new CustomEvent("progresssync:applied", { detail: { keys: keys } }));
+    } catch (e) { /* */ }
+  }
+
+  /* 병합 결과를 localStorage에 반영. 바뀐 키 배열 반환 */
+  function applyMerged(doc) {
+    var desired = {};
+    desired[K.poca] = doc.poca;
+    desired[K.time] = doc.time;
+    desired[K.sci] = doc.study_lab.science;
+    desired[K.kor] = doc.study_lab.korean;
+    desired[K.vocab] = Core.vocabForStorage(doc.vocab);
+
+    var changed = [];
+    Object.keys(desired).forEach(function (k) {
+      var val = desired[k];
+      var curRaw = readRaw(k);
+      if (curRaw == null) {
+        if (localIsEmpty(k, val)) return;
+      } else {
+        var cur = null;
+        try { cur = JSON.parse(curRaw); } catch (e) { cur = undefined; }
+        if (cur !== undefined && Core.stableStringify(cur) === Core.stableStringify(val)) return;
+      }
+      var raw = JSON.stringify(val);
+      if (writeRaw(k, raw)) {
+        S.snapshots[k] = raw;
+        changed.push(k);
+      }
+    });
+
+    var ts = doc.study_lab.updated_at || {};
+    var nextMeta = {
+      science: Core.num(ts.science),
+      korean: Core.num(ts.korean),
+      vocab: Core.num(doc.vocab && doc.vocab.updatedAt)
+    };
+    if (nextMeta.science !== S.meta.science || nextMeta.korean !== S.meta.korean || nextMeta.vocab !== S.meta.vocab) {
+      S.meta = nextMeta;
+      saveMeta();
+    }
+    if (changed.length) dispatchApplied(changed);
+    return changed;
+  }
+
+  /* ── 상태 칩 ── */
+  function setStatus(st, errText) {
+    S.status = st;
+    if (errText !== undefined) S.lastError = errText;
+    updateChip();
+    updateModalInfo();
+  }
+  function updateChip() {
+    var el = S.chip;
+    if (!el) return;
+    var st = S.status;
+    el.textContent = STATUS_TEXT[st] || STATUS_TEXT.readonly;
+    el.className = "psync-chip " + st;
+    if (st === "error" && S.lastError) el.title = "동기화 오류: " + S.lastError + " — 눌러서 설정 확인";
+    else if (!readToken()) el.title = "이 기기는 읽기 전용 · 눌러서 GitHub 토큰 넣기 (OMR·study-lab·english 공통)";
+    else el.title = "GitHub study-lab/data/progress.json 과 동기화";
+  }
+  function updateModalInfo() {
+    if (!S.modal) return;
+    var has = !!readToken();
+    var stEl = S.modal.querySelector("#psyncTokenState");
+    var lineEl = S.modal.querySelector("#psyncStatusLine");
+    var delBtn = S.modal.querySelector("#psyncDel");
+    var input = S.modal.querySelector("#psyncTokenInput");
+    if (stEl) stEl.textContent = has ? "저장됨" : "없음";
+    if (lineEl) lineEl.textContent = (STATUS_TEXT[S.status] || STATUS_TEXT.readonly) + ((S.status === "error" && S.lastError) ? " — " + S.lastError : "");
+    if (delBtn) delBtn.hidden = !has;
+    if (input) input.placeholder = has ? "새 토큰으로 바꾸려면 여기에 붙여넣기" : "github_pat_…";
+  }
+  function setMsg(text, kind) {
+    if (!S.modal) return;
+    var el = S.modal.querySelector("#psyncMsg");
+    if (!el) return;
+    if (!text) { el.hidden = true; el.textContent = ""; return; }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = "psync-msg " + (kind || "info");
+  }
+
+  /* ── 토큰 모달 ── */
+  function openModal() {
+    if (!S.modal) return;
+    setMsg("");
+    var input = S.modal.querySelector("#psyncTokenInput");
+    if (input) input.value = "";
+    updateModalInfo();
+    S.modal.classList.add("open");
+    if (!readToken()) setTimeout(function () { try { input && input.focus(); } catch (e) { /* */ } }, 30);
+  }
+  function closeModal() {
+    if (!S.modal) return;
+    S.modal.classList.remove("open");
+    var input = S.modal.querySelector("#psyncTokenInput");
+    if (input) input.value = "";
+    setMsg("");
+  }
+
+  function authHeaders(token) {
+    return {
+      "Authorization": "Bearer " + token,
+      "Accept": "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28"
+    };
+  }
+  function httpError(status, message) {
+    var e = new Error(message || ("HTTP " + status));
+    e.status = status;
+    return e;
+  }
+  function b64Encode(str) {
+    var bytes = new TextEncoder().encode(str);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  function b64Decode(b64) {
+    var bin = atob(String(b64 || "").replace(/\s/g, ""));
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function friendlyError(e) {
+    var st = e && e.status;
+    if (st === 401) return "토큰이 유효하지 않아요 (401)";
+    if (st === 403) return "토큰 권한/요청 한도 오류 (403)";
+    if (st === 404) return "저장소 파일에 접근할 수 없어요 (404) — 토큰의 junhojay0102/study-lab 저장소 권한(Contents Read and write)을 확인해 주세요";
+    return (e && e.message) || String(e);
+  }
+
+  /* ── GitHub Contents API ── */
+  async function apiGet(token) {
+    var res = await fetch(CFG.apiUrl + "?t=" + Date.now(), {
+      method: "GET",
+      headers: authHeaders(token),
+      cache: "no-store"
+    });
+    if (res.status === 404) return null;   // 파일 없음(또는 저장소 접근 불가 — PUT 단계에서 판별)
+    if (!res.ok) throw httpError(res.status, "원격 파일 조회 실패 (HTTP " + res.status + ")");
+    var json = await res.json();
+    var doc = null;
+    try { doc = JSON.parse(b64Decode(json.content)); } catch (e) { doc = null; }
+    return { sha: json.sha, doc: Core.normalizeDoc(doc) };
+  }
+  async function apiPut(token, doc, sha) {
+    var body = {
+      message: "sync: progress " + new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC",
+      content: b64Encode(JSON.stringify(doc, null, 2) + "\n")
+    };
+    if (sha) body.sha = sha;
+    var res = await fetch(CFG.apiUrl, {
+      method: "PUT",
+      headers: Object.assign({}, authHeaders(token), { "Content-Type": "application/json" }),
+      body: JSON.stringify(body)
+    });
+    if (res.status === 409) return { ok: false, conflict: true, status: 409 };
+    if (!res.ok) {
+      var msg = "";
+      try { var j = await res.json(); msg = j && j.message ? j.message : ""; } catch (e) { /* */ }
+      return { ok: false, status: res.status, message: msg };
+    }
+    var json = await res.json().catch(function () { return null; });
+    return { ok: true, sha: json && json.content ? json.content.sha : null };
+  }
+
+  /* ── 공개 읽기 → 병합 ── */
+  async function pull() {
+    if (S.pulling || S.pushing) return;
+    S.pulling = true;
+    if (S.status === "readonly" || S.status === "synced") { /* keep */ }
+    try {
+      var res = await fetch(CFG.rawUrl + "?t=" + Date.now(), { cache: "no-store" });
+      if (res.status === 404) {
+        setStatus(readToken() ? "synced" : "readonly");
+        return;
+      }
+      if (!res.ok) throw httpError(res.status, "progress.json " + res.status);
+      var remote = Core.normalizeDoc(await res.json());
+      var merged = Core.mergeDocs(readLocal(), remote, new Date().toISOString());
+      applyMerged(merged);
+      var needsPush = Core.stableStringify(Core.dataOfDoc(merged)) !== Core.stableStringify(Core.dataOfDoc(remote));
+      if (!readToken()) { setStatus("readonly", ""); return; }
+      if (needsPush || S.dirty) { schedulePush(); }
+      else setStatus("synced", "");
+    } catch (e) {
+      S.lastError = e.message || String(e);
+      setStatus(readToken() ? "error" : "readonly");
+    } finally { S.pulling = false; }
+  }
+
+  /* ── 디바운스 자동 쓰기 ── */
+  function schedulePush(delay) {
+    if (!readToken()) { S.dirty = true; setStatus("readonly"); return; }
+    S.dirty = true;
+    setStatus("saving");
+    clearTimeout(S.pushTimer);
+    S.pushTimer = setTimeout(function () {
+      S.pushTimer = null;
+      pushNow();
+    }, delay == null ? CFG.debounceMs : delay);
+  }
+
+  async function pushNow() {
+    if (S.pushing) { S.dirty = true; schedulePush(CFG.debounceMs); return; }
+    var token = readToken();
+    if (!token) { setStatus("readonly"); return; }
+    S.pushing = true;
+    S.dirty = false;
+    setStatus("saving");
+    try {
+      var remote = await apiGet(token);
+      var merged = Core.mergeDocs(readLocal(), remote ? remote.doc : Core.emptyDoc(), new Date().toISOString());
+      applyMerged(merged);
+      var put = await apiPut(token, merged, remote ? remote.sha : null);
+      if (put.conflict) {
+        var fresh = await apiGet(token);
+        merged = Core.mergeDocs(readLocal(), fresh ? fresh.doc : Core.emptyDoc(), new Date().toISOString());
+        applyMerged(merged);
+        put = await apiPut(token, merged, fresh ? fresh.sha : null);
+      }
+      if (!put.ok) throw httpError(put.status, put.message || friendlyError({ status: put.status }));
+      S.lastSyncedAt = Date.now();
+      S.lastError = "";
+      setStatus("synced", "");
+    } catch (e) {
+      S.lastError = friendlyError(e);
+      S.dirty = true;
+      setStatus("error");
+    } finally { S.pushing = false; }
+  }
+
+  /* ── 로컬 변경 감지 (1초 폴링) ── */
+  function pollOnce() {
+    if (S.pushing) return;
+    var now = Date.now();
+    var any = false;
+    [[K.sci, "science"], [K.kor, "korean"], [K.vocab, "vocab"]].forEach(function (pair) {
+      var k = pair[0], field = pair[1];
+      var raw = readRaw(k);
+      if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
+        S.snapshots[k] = raw == null ? null : raw;
+        if (raw != null) S.meta[field] = Math.max(S.meta[field] || 0, now);
+        any = true;
+      }
+    });
+    [K.poca, K.time].forEach(function (k) {
+      var raw = readRaw(k);
+      if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
+        S.snapshots[k] = raw == null ? null : raw;
+        any = true;
+      }
+    });
+    if (any) {
+      saveMeta();
+      schedulePush();
+    }
+  }
+
+  /* ── 다른 탭/창의 localStorage 변경 ── */
+  function onStorage(e) {
+    if (!e || !e.key) return;
+    if (e.key === CFG.patKey) {
+      updateChip();
+      updateModalInfo();
+      if (readToken()) schedulePush(0); else setStatus("readonly");
+      return;
+    }
+    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab];
+    if (tracked.indexOf(e.key) === -1) return;
+    S.snapshots[e.key] = e.newValue;
+    dispatchApplied([e.key]);
+  }
+
+  /* ── 토큰 저장/삭제 ── */
+  async function saveToken() {
+    if (!S.modal) return;
+    var input = S.modal.querySelector("#psyncTokenInput");
+    var btn = S.modal.querySelector("#psyncSave");
+    var raw = String((input && input.value) || "").trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "");
+    if (!raw) { setMsg("토큰을 붙여넣어 줘.", "err"); if (input) input.focus(); return; }
+    if (/\s/.test(raw)) { setMsg("토큰에 공백이 들어 있어. 복사한 값을 다시 확인해 줘.", "err"); return; }
+    btn.disabled = true;
+    var prev = btn.textContent;
+    btn.textContent = "확인 중...";
+    setMsg("GitHub에 토큰을 확인하는 중...", "info");
+    try {
+      var res = await fetch(CFG.repoApiUrl + "?t=" + Date.now(), { method: "GET", headers: authHeaders(raw), cache: "no-store" });
+      if (res.status === 401) { setMsg("토큰이 유효하지 않아 (401). 복사한 값이 맞는지 확인해 줘.", "err"); return; }
+      if (res.status === 404) { setMsg("이 토큰으로 junhojay0102/study-lab 저장소에 접근할 수 없어 (404). Fine-grained 토큰이면 Repository access에 study-lab을 추가해 줘.", "err"); return; }
+      if (res.status === 403) { setMsg("권한 오류(403)야. 잠시 후 다시 시도하거나 토큰 권한을 확인해 줘.", "err"); return; }
+      if (!res.ok) { setMsg("토큰 확인 실패 (HTTP " + res.status + ").", "err"); return; }
+      var info = await res.json();
+      if (info && info.permissions && info.permissions.push === false) {
+        setMsg("토큰에 쓰기 권한이 없어. Repository permissions → Contents를 Read and write로 바꿔 줘.", "err");
+        return;
+      }
+      writeRaw(CFG.patKey, raw);
+      if (input) input.value = "";
+      setMsg("토큰 저장 완료! 첫 동기화를 시작할게.", "ok");
+      updateModalInfo();
+      setTimeout(function () { closeModal(); schedulePush(0); }, 450);
+    } catch (err) {
+      setMsg("네트워크 오류로 토큰을 확인하지 못했어. 연결을 확인해 줘.", "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  }
+  function deleteToken() {
+    removeRaw(CFG.patKey);
+    setStatus("readonly");
+    setMsg("저장된 토큰을 삭제했어. 이제 이 기기는 읽기 전용(로컬 저장만)이야.", "info");
+    updateModalInfo();
+  }
+
+  /* ── UI 생성 ── */
+  function buildUI() {
+    if (!document.getElementById("psyncStyle")) {
+      var st = document.createElement("style");
+      st.id = "psyncStyle";
+      st.textContent =
+        '.psync-chip{position:fixed;right:10px;bottom:calc(74px + env(safe-area-inset-bottom));z-index:46;display:inline-flex;align-items:center;gap:4px;margin:0;padding:6px 10px;border-radius:999px;border:1px solid rgba(120,130,150,.35);background:rgba(255,253,248,.94);color:#3b4252;font:800 11px/1.2 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;box-shadow:0 2px 8px rgba(15,20,30,.14);cursor:pointer;-webkit-tap-highlight-color:transparent;opacity:.94}' +
+        '.psync-chip.saving{opacity:.8}' +
+        '.psync-chip.error{border-color:#d97706;color:#b45309}' +
+        '@media (prefers-color-scheme:dark){.psync-chip{background:rgba(27,30,38,.94);color:#e6e9f0;border-color:rgba(150,160,180,.3)}.psync-chip.error{color:#fbbf24}}' +
+        '.psync-modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;justify-content:center;padding:14px;background:rgba(12,15,22,.55)}' +
+        '.psync-modal.open{display:flex}' +
+        '.psync-card{width:100%;max-width:360px;background:#fffdf8;color:#1e2430;border-radius:20px;padding:16px 16px 14px;box-shadow:0 12px 40px rgba(0,0,0,.28);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;word-break:keep-all}' +
+        '@media (prefers-color-scheme:dark){.psync-card{background:#1b1e26;color:#eef1f7}}' +
+        '.psync-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:16px;font-weight:900}' +
+        '.psync-head button{border:0;background:none;color:inherit;font-size:16px;font-weight:900;padding:4px 8px;cursor:pointer;opacity:.7}' +
+        '.psync-desc{margin:0 0 10px;font-size:12.5px;opacity:.8}' +
+        '.psync-state{font-size:12px;opacity:.85;margin-bottom:10px}' +
+        '.psync-label{display:block;font-size:12px;font-weight:800;margin-bottom:4px}' +
+        '.psync-card input{width:100%;box-sizing:border-box;border:1.5px solid rgba(120,130,150,.4);border-radius:12px;padding:10px 12px;font-size:14px;background:transparent;color:inherit}' +
+        '.psync-msg{margin-top:8px;font-size:12px;font-weight:700;padding:8px 10px;border-radius:10px;background:rgba(120,130,150,.12)}' +
+        '.psync-msg.err{color:#b91c1c;background:rgba(185,28,28,.1)}' +
+        '.psync-msg.ok{color:#047857;background:rgba(4,120,87,.1)}' +
+        '@media (prefers-color-scheme:dark){.psync-msg.err{color:#fca5a5}.psync-msg.ok{color:#6ee7b7}}' +
+        '.psync-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}' +
+        '.psync-actions button{border:1.5px solid rgba(120,130,150,.4);background:transparent;color:inherit;border-radius:12px;padding:8px 12px;font-size:13px;font-weight:800;cursor:pointer}' +
+        '.psync-actions button.primary{background:#1e2430;color:#fff;border-color:#1e2430}' +
+        '@media (prefers-color-scheme:dark){.psync-actions button.primary{background:#eef1f7;color:#1b1e26;border-color:#eef1f7}}';
+      document.head.appendChild(st);
+    }
+
+    if (!S.chip) {
+      var chip = document.createElement("button");
+      chip.type = "button";
+      chip.id = "progressSyncChip";
+      chip.className = "psync-chip readonly";
+      chip.setAttribute("aria-label", "진척도 동기화 상태 — 눌러서 GitHub 토큰 설정");
+      chip.addEventListener("click", openModal);
+      document.body.appendChild(chip);
+      S.chip = chip;
+    }
+
+    if (!S.modal) {
+      var m = document.createElement("div");
+      m.id = "progressSyncModal";
+      m.className = "psync-modal";
+      m.innerHTML =
+        '<div class="psync-card" role="dialog" aria-modal="true" aria-label="진척도 동기화 설정">' +
+          '<div class="psync-head"><b>☁ 진척도 동기화</b><button type="button" data-psync="close" aria-label="닫기">✕</button></div>' +
+          '<p class="psync-desc">포카 조각·공부 시간·국어/과학 학습·함보카 FSRS를 <b>study-lab</b> 저장소 <code>data/progress.json</code>에 합쳐요. GitHub 토큰을 한 번 넣으면 OMR·study-lab·english 세 앱이 함께 동기화돼요.</p>' +
+          '<div class="psync-state">토큰: <b id="psyncTokenState">없음</b> · 상태: <span id="psyncStatusLine">읽기 전용</span></div>' +
+          '<label class="psync-label" for="psyncTokenInput">GitHub Personal Access Token</label>' +
+          '<input id="psyncTokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…">' +
+          '<div id="psyncMsg" class="psync-msg" hidden></div>' +
+          '<div class="psync-actions">' +
+            '<button type="button" id="psyncDel" data-psync="delete" hidden>토큰 삭제</button>' +
+            '<button type="button" data-psync="close">닫기</button>' +
+            '<button type="button" id="psyncSave" class="primary" data-psync="save">저장</button>' +
+          '</div>' +
+        '</div>';
+      m.addEventListener("click", function (e) {
+        if (e.target === m) { closeModal(); return; }
+        var t = e.target && e.target.closest ? e.target.closest("[data-psync]") : null;
+        if (!t) return;
+        var act = t.getAttribute("data-psync");
+        if (act === "close") closeModal();
+        else if (act === "save") saveToken();
+        else if (act === "delete") deleteToken();
+      });
+      m.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") closeModal();
+        if (e.key === "Enter" && e.target && e.target.id === "psyncTokenInput") { e.preventDefault(); saveToken(); }
+      });
+      document.body.appendChild(m);
+      S.modal = m;
+    }
+  }
+
+  /* ── 시작 ── */
+  function init() {
+    loadMeta();
+    var firstRun = readJson(CFG.metaKey) == null;
+    if (firstRun) {
+      var now = Date.now();
+      var sci = readJson(K.sci), kor = readJson(K.kor), voc = readJson(K.vocab);
+      if (sci && !localIsEmpty(K.sci, sci)) S.meta.science = now;
+      if (kor && !localIsEmpty(K.kor, kor)) S.meta.korean = now;
+      if (voc && !localIsEmpty(K.vocab, voc)) S.meta.vocab = now;
+      saveMeta();
+    }
+    takeSnapshots();
+    buildUI();
+    setStatus(readToken() ? "synced" : "readonly", "");
+    pull();
+    setInterval(pollOnce, CFG.pollMs);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible") pull();
+    });
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("pagehide", function () {
+      if (S.dirty && readToken() && !S.pushing) { try { pushNow(); } catch (e) { /* */ } }
+    });
+  }
+
+  root.ProgressSync = {
+    config: CFG,
+    pull: pull,
+    pushNow: pushNow,
+    schedulePush: schedulePush,
+    openModal: openModal,
+    closeModal: closeModal,
+    getStatus: function () {
+      return { status: S.status, lastError: S.lastError, lastSyncedAt: S.lastSyncedAt, hasToken: !!readToken() };
+    }
+  };
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+
+})(typeof window !== "undefined" ? window : globalThis, function () {
+  "use strict";
+
+  /* =====================================================================
+   * Core — 순수 병합 로직 (Node 단위 테스트용 · module.exports)
+   * ===================================================================== */
+  var CFG = {
+    owner: "junhojay0102",
+    repo: "study-lab",
+    path: "data/progress.json",
+    rawUrl: "https://junhojay0102.github.io/study-lab/data/progress.json",
+    apiUrl: "https://api.github.com/repos/junhojay0102/study-lab/contents/data/progress.json",
+    repoApiUrl: "https://api.github.com/repos/junhojay0102/study-lab",
+    patKey: "omr.v1.pat",
+    metaKey: "study_progress_sync_meta_v1",
+    keys: {
+      poca: "study_lab_poca_v1",
+      time: "study_lab_time_v1",
+      sci: "study_lab_study_science_v1",
+      kor: "study_lab_study_korean_v1",
+      vocab: "omr_vocab_v1"
+    },
+    debounceMs: 1500,
+    pollMs: 1000
+  };
+  var POCA_CARD_IDS = [
+    "beomgyu", "taehyun", "soobin", "yeonjun", "hueningkai",
+    "s2_beomgyu", "s2_taehyun", "s2_soobin", "s2_yeonjun", "s2_hueningkai"
+  ];
+  var HISTORY_MAX = 120;
+  var PER_CARD = 4;
+
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function num(v) { var n = Number(v); return isFinite(n) ? n : 0; }
+  function str(v) { return v == null ? "" : String(v); }
+  function clone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+  function stableStringify(v) {
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+    var keys = Object.keys(v).sort();
+    return "{" + keys.map(function (k) { return JSON.stringify(k) + ":" + stableStringify(v[k]); }).join(",") + "}";
+  }
+
+  /* ── poca (v2) ── */
+  function countCompleted(st) {
+    var n = 0;
+    Object.keys(st.pieces).forEach(function (id) { if (st.pieces[id] >= PER_CARD) n++; });
+    return n;
+  }
+  function normalizePoca(raw) {
+    var st = { v: 2, pieces: {}, dup: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    var ids = {};
+    POCA_CARD_IDS.forEach(function (id) { ids[id] = true; });
+    var sp = isObj(raw && raw.pieces) ? raw.pieces : {};
+    var sd = isObj(raw && raw.dup) ? raw.dup : {};
+    Object.keys(sp).forEach(function (k) { ids[k] = true; });
+    Object.keys(sd).forEach(function (k) { ids[k] = true; });
+    Object.keys(ids).forEach(function (id) {
+      var n = Math.max(0, Math.floor(num(sp[id])));
+      var d = Math.max(0, Math.floor(num(sd[id])));
+      if (n > PER_CARD) { d += n - PER_CARD; n = PER_CARD; }
+      st.pieces[id] = n;
+      st.dup[id] = d;
+    });
+    if (isObj(raw)) {
+      if (Array.isArray(raw.special)) {
+        raw.special.forEach(function (k) { if (st.pieces[k] >= PER_CARD) st.special[k] = true; });
+      } else if (isObj(raw.special)) {
+        Object.keys(raw.special).forEach(function (k) { if (raw.special[k] && st.pieces[k] >= PER_CARD) st.special[k] = true; });
+      }
+      if (Array.isArray(raw.awardedQuestions)) {
+        raw.awardedQuestions.forEach(function (k) { var c = str(k).trim().toUpperCase(); if (c) st.awardedQuestions[c] = {}; });
+      } else if (isObj(raw.awardedQuestions)) {
+        Object.keys(raw.awardedQuestions).forEach(function (k) {
+          var c = str(k).trim().toUpperCase();
+          if (c) st.awardedQuestions[c] = raw.awardedQuestions[k] === true ? {} : clone(raw.awardedQuestions[k]);
+        });
+      }
+      if (Array.isArray(raw.history)) st.history = raw.history.filter(isObj).slice(0, HISTORY_MAX);
+    }
+    st.completedCount = countCompleted(st);
+    return st;
+  }
+  function mergePoca(a, b) {
+    var A = normalizePoca(a), B = normalizePoca(b);
+    var out = normalizePoca(null);
+    var ids = {};
+    Object.keys(A.pieces).concat(Object.keys(B.pieces)).forEach(function (id) { ids[id] = true; });
+    Object.keys(ids).forEach(function (id) {
+      out.pieces[id] = Math.max(A.pieces[id] || 0, B.pieces[id] || 0);
+      out.dup[id] = Math.max(A.dup[id] || 0, B.dup[id] || 0);
+    });
+    Object.keys(A.special).forEach(function (k) { if (out.pieces[k] >= PER_CARD) out.special[k] = true; });
+    Object.keys(B.special).forEach(function (k) { if (out.pieces[k] >= PER_CARD) out.special[k] = true; });
+    var qkeys = {};
+    Object.keys(A.awardedQuestions).concat(Object.keys(B.awardedQuestions)).forEach(function (k) { qkeys[k] = true; });
+    Object.keys(qkeys).forEach(function (k) {
+      var aa = A.awardedQuestions[k], bb = B.awardedQuestions[k];
+      if (!aa) out.awardedQuestions[k] = clone(bb);
+      else if (!bb) out.awardedQuestions[k] = clone(aa);
+      else out.awardedQuestions[k] = clone(num(bb.at) > num(aa.at) ? bb : aa);
+    });
+    var seen = {};
+    var hist = [];
+    A.history.concat(B.history).forEach(function (h) {
+      var key = [h.type || "", h.code || "", h.card || "", num(h.at), h.duplicate ? 1 : 0, h.completed ? 1 : 0].join("|");
+      if (seen[key]) return;
+      seen[key] = true;
+      hist.push(clone(h));
+    });
+    hist.sort(function (x, y) { return num(y.at) - num(x.at); });
+    out.history = hist.slice(0, HISTORY_MAX);
+    out.completedCount = countCompleted(out);
+    return out;
+  }
+
+  /* ── time (v1) ── */
+  function normalizeTime(raw) {
+    var d = { v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0, last_active: 0, updated_at: 0 };
+    if (!isObj(raw)) return d;
+    d.total_seconds = Math.max(0, Math.floor(num(raw.total_seconds)));
+    d.bucket_seconds = Math.min(d.total_seconds, Math.max(0, Math.floor(num(raw.bucket_seconds))));
+    d.reset_seq = Math.max(0, Math.floor(num(raw.reset_seq)));
+    d.spent_seq = Math.max(0, Math.floor(num(raw.spent_seq)));
+    d.last_active = Math.max(0, Math.floor(num(raw.last_active)));
+    d.updated_at = Math.max(0, Math.floor(num(raw.updated_at)));
+    return d;
+  }
+  function mergeTime(a, b) {
+    var A = normalizeTime(a), B = normalizeTime(b);
+    var total = Math.max(A.total_seconds, B.total_seconds);
+    var bucket;
+    if (A.reset_seq > B.reset_seq) bucket = A.bucket_seconds;
+    else if (B.reset_seq > A.reset_seq) bucket = B.bucket_seconds;
+    else if (A.updated_at > B.updated_at) bucket = A.bucket_seconds;
+    else if (B.updated_at > A.updated_at) bucket = B.bucket_seconds;
+    else bucket = Math.max(A.bucket_seconds, B.bucket_seconds);
+    return {
+      v: 1,
+      total_seconds: total,
+      bucket_seconds: Math.min(total, Math.max(0, bucket)),
+      reset_seq: Math.max(A.reset_seq, B.reset_seq),
+      spent_seq: Math.max(A.spent_seq, B.spent_seq),
+      last_active: Math.max(A.last_active, B.last_active),
+      updated_at: Math.max(A.updated_at, B.updated_at)
+    };
+  }
+
+  /* ── study_lab (science · korean) ── */
+  function normalizeSci(raw) {
+    var d = { answers: {}, hints: {}, explains: {} };
+    if (!isObj(raw)) return d;
+    if (isObj(raw.answers)) d.answers = clone(raw.answers);
+    if (isObj(raw.hints)) d.hints = clone(raw.hints);
+    if (isObj(raw.explains)) d.explains = clone(raw.explains);
+    return d;
+  }
+  var KOR_FIELDS = ["choice", "hints", "explains", "essays", "grades", "memos", "highlights"];
+  function normalizeKor(raw) {
+    var d = {};
+    KOR_FIELDS.forEach(function (k) { d[k] = {}; });
+    if (!isObj(raw)) return d;
+    KOR_FIELDS.forEach(function (k) { if (isObj(raw[k])) d[k] = clone(raw[k]); });
+    return d;
+  }
+  function hk(m) { return isObj(m) ? m : {}; }
+  function hasVal(v) { return v !== undefined && v !== null && v !== ""; }
+  /* 키별 합집합 · 양쪽에 다르게 있으면 remoteWins 쪽 */
+  function mergeValueMaps(a, b, remoteWins) {
+    a = hk(a); b = hk(b);
+    var out = {};
+    var keys = {};
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) { keys[k] = true; });
+    Object.keys(keys).forEach(function (k) {
+      var av = a[k], bv = b[k];
+      var aHas = hasVal(av), bHas = hasVal(bv);
+      if (!aHas && !bHas) { if (av !== undefined) out[k] = clone(av); else if (bv !== undefined) out[k] = clone(bv); }
+      else if (!aHas) out[k] = clone(bv);
+      else if (!bHas) out[k] = clone(av);
+      else if (stableStringify(av) === stableStringify(bv)) out[k] = clone(av);
+      else out[k] = clone(remoteWins ? bv : av);
+    });
+    return out;
+  }
+  /* 힌트·해설 같은 불리언 플래그: 하나라도 true면 true (진행 유지) */
+  function mergeFlagMaps(a, b) {
+    a = hk(a); b = hk(b);
+    var out = {};
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) {
+      if (a[k] || b[k]) out[k] = true;
+      else if (!(k in out)) out[k] = (k in a) ? a[k] : b[k];
+    });
+    return out;
+  }
+  /* 국어 지문 형광펜: setId 별 인덱스 배열 합집합 */
+  function mergeArrayMaps(a, b) {
+    a = hk(a); b = hk(b);
+    var out = {};
+    var keys = {};
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) { keys[k] = true; });
+    Object.keys(keys).forEach(function (k) {
+      var av = Array.isArray(a[k]) ? a[k] : [];
+      var bv = Array.isArray(b[k]) ? b[k] : [];
+      if (!av.length && !bv.length) return;
+      var seen = {};
+      out[k] = av.concat(bv).filter(function (v) { var t = typeof v + ":" + v; if (seen[t]) return false; seen[t] = true; return true; })
+        .sort(function (x, y) { return num(x) - num(y); });
+    });
+    return out;
+  }
+  function mergeMemos(a, b, remoteWins) {
+    a = hk(a); b = hk(b);
+    var out = {};
+    var keys = {};
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) { keys[k] = true; });
+    Object.keys(keys).forEach(function (k) {
+      var merged = mergeValueMaps(isObj(a[k]) ? a[k] : {}, isObj(b[k]) ? b[k] : {}, remoteWins);
+      if (Object.keys(merged).length) out[k] = merged;
+    });
+    return out;
+  }
+  function mergeSci(a, b, localTs, remoteTs) {
+    var A = normalizeSci(a), B = normalizeSci(b);
+    var remoteWins = num(remoteTs) > num(localTs);
+    return {
+      answers: mergeValueMaps(A.answers, B.answers, remoteWins),
+      hints: mergeFlagMaps(A.hints, B.hints),
+      explains: mergeFlagMaps(A.explains, B.explains)
+    };
+  }
+  function mergeKor(a, b, localTs, remoteTs) {
+    var A = normalizeKor(a), B = normalizeKor(b);
+    var remoteWins = num(remoteTs) > num(localTs);
+    return {
+      choice: mergeValueMaps(A.choice, B.choice, remoteWins),
+      hints: mergeFlagMaps(A.hints, B.hints),
+      explains: mergeFlagMaps(A.explains, B.explains),
+      essays: mergeValueMaps(A.essays, B.essays, remoteWins),
+      grades: mergeValueMaps(A.grades, B.grades, remoteWins),
+      memos: mergeMemos(A.memos, B.memos, remoteWins),
+      highlights: mergeArrayMaps(A.highlights, B.highlights)
+    };
+  }
+
+  /* ── vocab (함보카 · omr_vocab_v1) ── */
+  function defaultVocab() {
+    return {
+      v: 1,
+      examDate: "",
+      selected: [],
+      cards: {},
+      customSets: [],
+      poca: { streak: 0 },
+      pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
+      stats: { answered: 0, correct: 0 }
+    };
+  }
+  function normalizeVocab(raw) {
+    var d = defaultVocab();
+    if (!isObj(raw)) return d;
+    d.examDate = typeof raw.examDate === "string" ? raw.examDate : "";
+    if (Array.isArray(raw.selected)) d.selected = raw.selected.filter(function (x) { return typeof x === "string"; });
+    if (isObj(raw.cards)) {
+      Object.keys(raw.cards).forEach(function (id) { if (isObj(raw.cards[id])) d.cards[id] = clone(raw.cards[id]); });
+    }
+    if (Array.isArray(raw.customSets)) d.customSets = clone(raw.customSets.filter(isObj));
+    if (isObj(raw.poca)) d.poca = { streak: Math.max(0, Math.floor(num(raw.poca.streak))) };
+    if (isObj(raw.pref)) Object.assign(d.pref, clone(raw.pref));
+    if (isObj(raw.stats)) {
+      d.stats.answered = Math.max(0, Math.floor(num(raw.stats.answered)));
+      d.stats.correct = Math.max(0, Math.floor(num(raw.stats.correct)));
+    }
+    return d;
+  }
+  function vocabForStorage(v) { return normalizeVocab(v); }
+  function mergeCardEntries(a, b) {
+    if (!isObj(a)) return isObj(b) ? clone(b) : null;
+    if (!isObj(b)) return clone(a);
+    var la = num(a.last), lb = num(b.last);
+    if (lb !== la) return clone(lb > la ? b : a);
+    var ra = num(a.reps), rb = num(b.reps);
+    if (rb !== ra) return clone(rb > ra ? b : a);
+    var sa = num(a.S), sb = num(b.S);
+    if (sb !== sa) return clone(sb > sa ? b : a);
+    return clone(a);
+  }
+  function mergeVocab(a, b) {
+    var A = normalizeVocab(a), B = normalizeVocab(b);
+    var remoteWins = num(b && b.updatedAt) > num(a && a.updatedAt);
+    var out = defaultVocab();
+    var ids = {};
+    Object.keys(A.cards).concat(Object.keys(B.cards)).forEach(function (id) { ids[id] = true; });
+    Object.keys(ids).forEach(function (id) {
+      var c = mergeCardEntries(A.cards[id], B.cards[id]);
+      if (c) out.cards[id] = c;
+    });
+    var cmap = {};
+    A.customSets.forEach(function (s) { if (s && s.id) cmap[s.id] = clone(s); });
+    B.customSets.forEach(function (s) {
+      if (!s || !s.id) return;
+      if (!cmap[s.id] || remoteWins) cmap[s.id] = clone(s);
+    });
+    out.customSets = Object.keys(cmap).map(function (k) { return cmap[k]; });
+
+    if (B.selected.length && !A.selected.length) out.selected = B.selected.slice();
+    else if (A.selected.length && !B.selected.length) out.selected = A.selected.slice();
+    else out.selected = (remoteWins ? B.selected : A.selected).slice();
+
+    out.examDate = !A.examDate ? B.examDate : !B.examDate ? A.examDate : (remoteWins ? B.examDate : A.examDate);
+    out.pref = Object.assign({}, A.pref, B.pref, remoteWins ? B.pref : A.pref);
+    out.poca = { streak: remoteWins ? B.poca.streak : A.poca.streak };
+    out.stats = {
+      answered: Math.max(A.stats.answered, B.stats.answered),
+      correct: Math.max(A.stats.correct, B.stats.correct)
+    };
+    return out;
+  }
+
+  /* ── 문서 ── */
+  function emptyDoc() {
+    return {
+      v: 1,
+      updated_at: "",
+      poca: normalizePoca(null),
+      time: normalizeTime(null),
+      study_lab: {
+        science: normalizeSci(null),
+        korean: normalizeKor(null),
+        updated_at: { science: 0, korean: 0 }
+      },
+      vocab: Object.assign(defaultVocab(), { updatedAt: 0 })
+    };
+  }
+  function normalizeDoc(raw) {
+    var r = isObj(raw) ? raw : {};
+    var sl = isObj(r.study_lab) ? r.study_lab : {};
+    var ts = isObj(sl.updated_at) ? sl.updated_at : {};
+    var v = normalizeVocab(r.vocab);
+    v.updatedAt = Math.max(0, Math.floor(num(r.vocab && r.vocab.updatedAt)));
+    return {
+      v: 1,
+      updated_at: str(r.updated_at),
+      poca: normalizePoca(r.poca),
+      time: normalizeTime(r.time),
+      study_lab: {
+        science: normalizeSci(sl.science),
+        korean: normalizeKor(sl.korean),
+        updated_at: { science: num(ts.science), korean: num(ts.korean) }
+      },
+      vocab: v
+    };
+  }
+  /* local: { poca, time, sci, kor, vocab, ts:{science,korean,vocab} } */
+  function mergeDocs(local, remote, nowIso) {
+    var R = normalizeDoc(remote);
+    var ls = local || {};
+    var lts = isObj(ls.ts) ? ls.ts : {};
+    var sciLocalTs = num(lts.science), korLocalTs = num(lts.korean), vocabLocalTs = num(lts.vocab);
+    var sciRemoteTs = R.study_lab.updated_at.science, korRemoteTs = R.study_lab.updated_at.korean, vocabRemoteTs = R.vocab.updatedAt;
+
+    var sci = mergeSci(ls.sci, R.study_lab.science, sciLocalTs, sciRemoteTs);
+    var kor = mergeKor(ls.kor, R.study_lab.korean, korLocalTs, korRemoteTs);
+    var localVocab = normalizeVocab(ls.vocab);
+    localVocab.updatedAt = vocabLocalTs;
+    var vocab = mergeVocab(localVocab, R.vocab);
+    vocab.updatedAt = Math.max(vocabLocalTs, vocabRemoteTs);
+
+    return {
+      v: 1,
+      updated_at: nowIso || new Date().toISOString(),
+      poca: mergePoca(ls.poca, R.poca),
+      time: mergeTime(ls.time, R.time),
+      study_lab: {
+        science: sci,
+        korean: kor,
+        updated_at: { science: Math.max(sciLocalTs, sciRemoteTs), korean: Math.max(korLocalTs, korRemoteTs) }
+      },
+      vocab: vocab
+    };
+  }
+  function dataOfDoc(doc) {
+    var d = normalizeDoc(doc);
+    return {
+      poca: d.poca,
+      time: d.time,
+      study_lab: { science: d.study_lab.science, korean: d.study_lab.korean },
+      vocab: vocabForStorage(d.vocab)
+    };
+  }
+  function dataOfLocal(local) {
+    var l = local || {};
+    return {
+      poca: normalizePoca(l.poca),
+      time: normalizeTime(l.time),
+      study_lab: { science: normalizeSci(l.sci), korean: normalizeKor(l.kor) },
+      vocab: normalizeVocab(l.vocab)
+    };
+  }
+
+  return {
+    CFG: CFG,
+    POCA_CARD_IDS: POCA_CARD_IDS,
+    isObj: isObj, num: num, str: str, stableStringify: stableStringify,
+    normalizePoca: normalizePoca, mergePoca: mergePoca, countCompleted: countCompleted,
+    normalizeTime: normalizeTime, mergeTime: mergeTime,
+    normalizeSci: normalizeSci, normalizeKor: normalizeKor,
+    mergeSci: mergeSci, mergeKor: mergeKor, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
+    defaultVocab: defaultVocab, normalizeVocab: normalizeVocab, vocabForStorage: vocabForStorage,
+    mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
+    emptyDoc: emptyDoc, normalizeDoc: normalizeDoc, mergeDocs: mergeDocs, dataOfDoc: dataOfDoc, dataOfLocal: dataOfLocal
+  };
+});

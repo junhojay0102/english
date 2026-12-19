@@ -1,0 +1,2436 @@
+/*! english · 📚 함보카 VoCat×FSRS 95% 영단어 (vocab.js)
+ *  - 데이터: data/hamboka.json (클래스카드 '함보카 01' DAY 01~30 · 1,202카드)
+ *  - FSRS-4.5 기반 간격 반복 스케줄러(목표 기억률 R=0.95, 시험일 역산·클램핑)
+ *  - 6모드: 플래시카드 · 4지선다 · 예문 빈칸 · 받아쓰기/스펠링 · 깜빡이(+TTS) · 실전 모의시험
+ *  - 투바투 포카 조각: study-lab 과 같은 오리진의 localStorage "study_lab_poca_v1" 공유 (v2 스키마)
+ *    정답 누적 20개마다 조각 1개(ENG_STREAK_n), 확률 범규40·태현25·수빈20·연준10·휴닝카이5 → 시즌 1/2 선택
+ *    총 10장(시즌 1 Perfect Storm + 시즌 2 7TH YEAR), 4조각=1장, 완성 카드 중복 4개 = ✨ 스페셜 업그레이드 / 🔁 교환
+ *  - 외부 도메인/CDN 없음 · 의존성 없음 · 저장은 전부 브라우저 localStorage
+ */
+(function (root) {
+  "use strict";
+
+  /* =====================================================================
+   * 0. 유틸
+   * ===================================================================== */
+  const DAY = 86400000;
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+    });
+  }
+  function escapeReg(s) { return String(s == null ? "" : s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function shuffle(arr, rng) {
+    const r = typeof rng === "function" ? rng : Math.random;
+    const a = (arr || []).slice();
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1));
+      const t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+    return a;
+  }
+  function startOfDay(ms) { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  function parseDateStr(s) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return null;
+    const p = s.split("-").map(Number);
+    const dt = new Date(p[0], p[1] - 1, p[2]);
+    dt.setHours(0, 0, 0, 0);
+    if (dt.getFullYear() !== p[0] || dt.getMonth() !== p[1] - 1 || dt.getDate() !== p[2]) return null;
+    return dt.getTime();
+  }
+  function dateStr(ms) { const d = new Date(ms); return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function fmtDate(ms) {
+    const d = new Date(ms);
+    const wd = ["일", "월", "화", "수", "목", "금", "토"][d.getDay()];
+    return (d.getMonth() + 1) + "/" + d.getDate() + "(" + wd + ")";
+  }
+  function fmtDur(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return Math.floor(s / 60) + ":" + pad2(s % 60);
+  }
+  function fmtInterval(days) {
+    if (!isFinite(days) || days <= 0) return "0분";
+    if (days < 1 / 24) return Math.max(1, Math.round(days * 24 * 60)) + "분";
+    if (days < 1) return (days * 24).toFixed(days * 24 < 10 ? 1 : 0) + "시간";
+    if (days < 10) return days.toFixed(1) + "일";
+    if (days < 60) return Math.round(days) + "일";
+    return (days / 30).toFixed(1) + "개월";
+  }
+  function levenshtein(a, b) {
+    a = String(a || ""); b = String(b || "");
+    const m = a.length, n = b.length;
+    if (!m) return n; if (!n) return m;
+    let prev = new Array(n + 1);
+    for (let j = 0; j <= n; j++) prev[j] = j;
+    for (let i = 1; i <= m; i++) {
+      const cur = [i];
+      for (let j = 1; j <= n; j++) {
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+      prev = cur;
+    }
+    return prev[n];
+  }
+
+  /* =====================================================================
+   * 1. FSRS-4.5 스케줄러 (순수 함수)
+   *    R(t,S) = (1 + FACTOR·t/S)^DECAY  (DECAY=-0.5, FACTOR=19/81 → t=S일 때 R=0.9)
+   *    간격 I(S,r) = S/FACTOR · (r^(1/DECAY) - 1)  → 목표 R=0.95면 I≈0.4605·S
+   * ===================================================================== */
+  const FSRS = (function () {
+    const W = [0.4072, 1.1829, 3.1262, 15.4722, 7.2102, 0.5316, 1.0651, 0.0234, 1.616, 0.1544,
+      1.007, 1.9395, 0.11, 0.2938, 2.2701, 2.9898, 0.5165]; // FSRS-4.5 기본 가중치(w15·w16은 아래 보정 계수로 대체)
+    const DECAY = -0.5;
+    const FACTOR = 19 / 81;
+    const TARGET = 0.95;
+    const HARD_MULT = 0.8;   // Hard 성공 시 안정성 보정
+    const EASY_BONUS = 1.3;  // Easy 성공 시 안정성 보정
+    const AGAIN_DELAY_MS = 10 * 60 * 1000; // Again(모름) → 10분 뒤 재복습
+    const GRADES = { AGAIN: 1, HARD: 2, GOOD: 3, EASY: 4 };
+
+    function D0(g) { return clamp(W[4] - Math.exp(W[5] * (g - 1)) + 1, 1, 10); }
+    function S0(g) { return Math.max(0.1, W[g - 1]); }
+    function newCard() { return { state: 0, S: 0, D: 0, reps: 0, lapses: 0, last: 0, due: 0 }; }
+
+    function retrievability(elapsedDays, S) {
+      if (!(S > 0)) return 0;
+      const t = Math.max(0, Number(elapsedDays) || 0);
+      return Math.pow(1 + FACTOR * t / S, DECAY);
+    }
+    function intervalDays(S, r) {
+      if (!(S > 0)) return 0;
+      const rr = clamp(typeof r === "number" ? r : TARGET, 0.5, 0.99);
+      return (S / FACTOR) * (Math.pow(rr, 1 / DECAY) - 1);
+    }
+
+    /* grade(card, g, now, examStart) → 새 카드 상태(순수). examStart(시험일 00:00)가 있으면
+     * 다음 복습이 시험일 전으로 클램핑된다. */
+    function grade(card, g, now, examStart) {
+      const c = card && typeof card === "object" ? card : newCard();
+      const cg = clamp(Math.round(g), 1, 4);
+      const reps = (c.reps || 0) + 1;
+      let S, D, lapses = c.lapses || 0, state;
+      if (!c.reps || !(c.S > 0)) {
+        S = S0(cg);
+        D = D0(cg);
+        state = cg === 1 ? 1 : 2;
+      } else {
+        const elapsed = Math.max(0, (now - (c.last || now)) / DAY);
+        const R = retrievability(elapsed, c.S);
+        const dDelta = cg === 1 ? W[6] * 2 : (cg === 4 ? -W[6] : 0); // -W6*(g-3)
+        const dRaw = clamp(c.D + dDelta, 1, 10);
+        D = clamp(W[7] * D0(4) + (1 - W[7]) * dRaw, 1, 10);
+        if (cg === 1) {
+          S = W[11] * Math.pow(D, -W[12]) * (Math.pow(c.S + 1, W[13]) - 1) * Math.exp((1 - R) * W[14]);
+          S = Math.max(0.1, S);
+          lapses += 1;
+          state = 3;
+        } else {
+          let mult = 1;
+          if (cg === 2) mult = HARD_MULT;
+          if (cg === 4) mult = EASY_BONUS;
+          S = c.S * (1 + Math.exp(W[8]) * (11 - D) * Math.pow(c.S, -W[9]) * (Math.exp((1 - R) * W[10]) - 1)) * mult;
+          S = Math.max(0.1, S);
+          state = 2;
+        }
+      }
+      let due;
+      if (cg === 1) {
+        due = now + AGAIN_DELAY_MS;
+      } else {
+        const iv = Math.max(intervalDays(S, TARGET), cg === 2 ? 0.25 : 0.5);
+        due = now + iv * DAY;
+        if (examStart) {
+          const cap = examStart - 1; // 시험일 00:00 직전까지
+          if (cap > now && due > cap) due = cap;
+        }
+      }
+      return { state: state, S: S, D: D, reps: reps, lapses: lapses, last: now, due: due };
+    }
+
+    function previewInterval(card, g, now, examStart) {
+      const n = grade(card, g, now, examStart);
+      return (n.due - now) / DAY;
+    }
+
+    return {
+      W: W, DECAY: DECAY, FACTOR: FACTOR, TARGET: TARGET, DAY: DAY,
+      HARD_MULT: HARD_MULT, EASY_BONUS: EASY_BONUS, AGAIN_DELAY_MS: AGAIN_DELAY_MS, GRADES: GRADES,
+      D0: D0, S0: S0, newCard: newCard, retrievability: retrievability, intervalDays: intervalDays,
+      grade: grade, previewInterval: previewInterval
+    };
+  })();
+
+  /* =====================================================================
+   * 2. Plan — 시험일 역산 · 오늘의 최적 플랜 · 상태 분류
+   * ===================================================================== */
+  const Plan = (function () {
+    const COMFORT = 60;   // 하루 권장 분량
+    const HARD = 100;     // 하루 과부하 경고
+    const NEW_COMFORT = 25; // 하루 새 단어 권장 상한
+    const NEW_HARD = 40;  // 하루 새 단어 과부하
+    const STUDY_CAP = 90; // 하루 처리 가능한 복습 터치 상한(추정)
+
+    function rNow(card, now) {
+      if (!card || !card.reps || !(card.S > 0)) return 0;
+      return FSRS.retrievability((now - card.last) / DAY, card.S);
+    }
+    function rExam(card, examStart) {
+      if (!card || !card.reps || !(card.S > 0)) return 0;
+      if (!examStart) return rNow(card, Date.now());
+      return FSRS.retrievability(Math.max(0, (examStart - card.last) / DAY), card.S);
+    }
+    function status(card, now, examStart) {
+      if (!card || !card.reps) return "new";
+      if (card.due <= now) return "due";
+      const mastered = examStart ? (rExam(card, examStart) >= FSRS.TARGET) : (rNow(card, now) >= FSRS.TARGET);
+      return mastered ? "mastered" : "learning";
+    }
+    const STATUS_LABEL = { new: "미학습", learning: "학습중", due: "복습예정", mastered: "95%+ 완전암기" };
+
+    function computePlan(cards, examDateStr, now) {
+      const list = cards || [];
+      const todayStart = startOfDay(now);
+      const examStart = parseDateStr(examDateStr);
+      const daysLeft = examStart == null ? null : Math.round((examStart - todayStart) / DAY);
+      const examRef = (daysLeft != null && daysLeft >= 0) ? examStart : null;
+
+      let learned = 0, mastered = 0, sumR = 0;
+      const dueNow = [], unseen = [], weakLearned = [];
+      list.forEach(function (c) {
+        const st = status(c, now, examRef);
+        const r = rNow(c, now);
+        sumR += r;
+        if (c && c.reps) learned++;
+        if (st === "mastered") mastered++;
+        if (st === "due") dueNow.push(c);
+        if (st === "new") unseen.push(c);
+        else if (st !== "mastered") weakLearned.push(c);
+      });
+      const total = list.length;
+      const avgRetention = total ? sumR / total : 0;
+
+      let focus = "none";
+      if (!total) focus = "empty";
+      else if (daysLeft == null) focus = "none";
+      else if (daysLeft < 0) focus = "past";
+      else if (daysLeft === 0) focus = "dday";
+      else if (daysLeft === 1) focus = "d1";
+      else focus = "normal";
+
+      let newToday = 0;
+      const reviewToday = dueNow.length;
+      if (focus === "normal") {
+        const newDays = Math.max(1, daysLeft - 1); // D-1은 약점 압축 스캔용으로 비움
+        newToday = Math.ceil(unseen.length / newDays);
+      } else if (focus === "d1" || focus === "dday") {
+        newToday = unseen.length;
+      } else if (focus === "none") {
+        newToday = unseen.length ? Math.min(unseen.length, 20) : 0;
+      } // past · empty → 0
+
+      // 지금 기준 95% 미만(미학습 포함) = 즉시 취약 수
+      let weakNow = 0;
+      list.forEach(function (c) { if (!c || !c.reps || rNow(c, now) < FSRS.TARGET) weakNow++; });
+
+      // ── 루틴 시뮬레이션(오늘부터 D-1까지, 매일 Good 가정) ──
+      const timeline = [];
+      let d1Scan = null, ddayScan = null;
+      if (examStart != null && daysLeft != null && daysLeft >= 1 && daysLeft <= 120 && total) {
+        const sim = list.map(function (c) {
+          const isNew = !(c && c.reps);
+          return {
+            isNew: isNew,
+            card: isNew ? FSRS.newCard() : { state: c.state || 2, S: c.S, D: c.D, reps: c.reps, lapses: c.lapses || 0, last: c.last, due: c.due }
+          };
+        });
+        const newIdx = [];
+        sim.forEach(function (s, i) { if (s.isNew) newIdx.push(i); });
+        let newPtr = 0;
+        const newDays = daysLeft >= 2 ? daysLeft - 1 : 1;
+        for (let d = 0; d < daysLeft; d++) {
+          const dayNow = d === 0 ? now : (todayStart + d * DAY + 10 * 3600 * 1000);
+          let reviewCount = 0, newCount = 0;
+          if (d < newDays && newToday > 0) {
+            for (let k = 0; k < newToday && newPtr < newIdx.length; k++) {
+              const i = newIdx[newPtr++];
+              sim[i].card = FSRS.grade(sim[i].card, 3, dayNow, examStart);
+              sim[i].isNew = false;
+              newCount++;
+            }
+          }
+          for (let i = 0; i < sim.length; i++) {
+            const s = sim[i];
+            if (s.isNew) continue;
+            if (s.card.due <= dayNow) {
+              s.card = FSRS.grade(s.card, 3, dayNow, examStart);
+              reviewCount++;
+            }
+          }
+          let remaining = 0;
+          for (let i = 0; i < sim.length; i++) {
+            const s = sim[i];
+            if (s.isNew) { remaining++; continue; }
+            const rE = FSRS.retrievability(Math.max(0, (examStart - s.card.last) / DAY), s.card.S);
+            if (rE < FSRS.TARGET) remaining++;
+          }
+          timeline.push({
+            d: d,
+            daysLeft: daysLeft - d,
+            newCount: newCount,
+            reviewCount: reviewCount,
+            remaining: remaining
+          });
+        }
+        d1Scan = timeline.length ? timeline[timeline.length - 1].remaining : weakNow;
+        ddayScan = d1Scan;
+      } else if (daysLeft === 0) {
+        ddayScan = weakNow;
+      } else if (daysLeft === 1) {
+        d1Scan = weakNow;
+        ddayScan = weakNow;
+      }
+
+      // ── 페이스 진단 ──
+      const warnings = [];
+      let level = "none";
+      function push(levelName, icon, text) { warnings.push({ level: levelName, icon: icon, text: text }); if (levelName === "danger") level = "danger"; else if (levelName === "warn" && level !== "danger") level = "warn"; else if (level === "none") level = "ok"; }
+      if (focus === "empty") {
+        push("ok", "📚", "시험 범위로 DAY 2~3개를 먼저 체크해 주세요.");
+      } else if (focus === "none") {
+        push("ok", "📅", "시험일을 입력하면 D-N과 95%(R=0.95) 역산 루틴을 자동으로 계산해요.");
+      } else if (focus === "past") {
+        push("warn", "⏰", "시험일이 지났어요. 새 시험일을 입력해 주세요.");
+      } else if (focus === "dday") {
+        if (weakNow === 0) push("ok", "🎉", "모든 단어가 95%+ 완전암기예요. 시험 잘 보세요!");
+        else push("warn", "🔥", "시험 당일! 95% 미만 " + weakNow + "개만 압축 스캔하고 시험 보러 가요.");
+      } else if (focus === "d1") {
+        if (unseen.length > 0) push("warn", "🔥", "D-1! 아직 미학습 " + unseen.length + "개가 있어요. 오늘 전부 훑고 95% 미만 " + weakNow + "개를 압축 스캔하세요.");
+        else if (weakNow > 0) push("ok", "🔥", "D-1 최종 약점 압축 스캔 — 95% 미만 " + weakNow + "개만 빠르게 훑어요.");
+        else push("ok", "🎉", "D-1인데 모든 단어가 95%+예요. 가볍게 한 번만 훑고 쉬어요.");
+      } else if (focus === "normal") {
+        const load = reviewToday + newToday;
+        const needTouches = Math.ceil(unseen.length * 2 + weakLearned.length * 1.2 + dueNow.length);
+        const capacity = Math.max(1, daysLeft) * STUDY_CAP;
+        let feasible = true;
+        if (newToday > NEW_HARD || load > HARD) {
+          feasible = false;
+          push("danger", "🚨", "오늘 분량 " + load + "개(새 단어 " + newToday + ")로 과부하예요. 범위를 줄이거나 시험일을 미루지 않으면 95%를 지키기 어려워요.");
+        } else if (newToday > NEW_COMFORT || load > COMFORT) {
+          push("warn", "⚠️", "오늘 분량이 빡세요 — 새 단어 " + newToday + " + 복습 " + reviewToday + ". 하루 20~25개 이하로 나누는 걸 추천해요.");
+        }
+        if (needTouches > capacity) {
+          feasible = false;
+          push("danger", "📉", "남은 " + daysLeft + "일 동안 필요한 복습 약 " + needTouches + "회 vs 하루 여유 " + STUDY_CAP + "회. 시험일을 늘리거나 DAY를 줄여 주세요.");
+        } else if (feasible) {
+          push("ok", "✅", "하루 새 단어 " + newToday + "개 페이스 · 남은 " + daysLeft + "일이면 95% 달성 가능해요.");
+        }
+      }
+
+      return {
+        now: now, todayStart: todayStart, examStart: examStart, examRef: examRef,
+        daysLeft: daysLeft, total: total, learned: learned, mastered: mastered,
+        avgRetention: avgRetention, unseenCount: unseen.length, dueNowCount: dueNow.length,
+        reviewToday: reviewToday, newToday: newToday, weakNow: weakNow,
+        d1Scan: d1Scan, ddayScan: ddayScan, timeline: timeline,
+        warnings: warnings, level: level, focus: focus,
+        target: FSRS.TARGET
+      };
+    }
+
+    /* 오늘의 학습 큐: 일반 → (오늘 복습 대기) + (새 단어 newToday개) / D-1·D-Day → 95% 미만 약점 스캔 */
+    function todayQueue(cards, plan, now) {
+      const list = cards || [];
+      const examRef = plan && plan.examRef;
+      if (plan && (plan.focus === "dday" || plan.focus === "d1")) {
+        const weak = list.filter(function (c) { return !c || !c.reps || rNow(c, now) < FSRS.TARGET; });
+        weak.sort(function (a, b) { return rNow(a, now) - rNow(b, now); });
+        return weak.map(function (c) { return c.id; });
+      }
+      const due = list.filter(function (c) { return c.reps && c.due <= now; }).sort(function (a, b) { return a.due - b.due; });
+      const neu = list.filter(function (c) { return !c.reps; });
+      const take = plan ? Math.min(plan.newToday, neu.length) : neu.length;
+      return due.map(function (c) { return c.id; }).concat(neu.slice(0, take).map(function (c) { return c.id; }));
+    }
+
+    /* 플래시카드용 우선순위 정렬: 복습 대기 → 새 단어 → 학습중 → 완전암기 */
+    function priorityOrder(ids, cardState, now, examStart) {
+      const order = { due: 0, new: 1, learning: 2, mastered: 3 };
+      return ids.slice().sort(function (a, b) {
+        const sa = cardState[a] || {}, sb = cardState[b] || {};
+        const oa = order[status(sa, now, examStart)] || 9, ob = order[status(sb, now, examStart)] || 9;
+        if (oa !== ob) return oa - ob;
+        return (sa.due || 0) - (sb.due || 0);
+      });
+    }
+
+    return {
+      COMFORT: COMFORT, HARD: HARD, NEW_COMFORT: NEW_COMFORT, NEW_HARD: NEW_HARD, STUDY_CAP: STUDY_CAP,
+      STATUS_LABEL: STATUS_LABEL,
+      rNow: rNow, rExam: rExam, status: status, computePlan: computePlan, todayQueue: todayQueue, priorityOrder: priorityOrder
+    };
+  })();
+
+  /* =====================================================================
+   * 3. Poca — study-lab "study_lab_poca_v1" 공유 저장소 (study-lab poca.js v2와 정확히 같은 스키마)
+   *    정답 누적 20개마다 조각 1개, awardedQuestions 키는 ENG_STREAK_n
+   *    v2 = { v:2, pieces:{cardId:0..4}, dup:{cardId:n}, special:{cardId:true},
+   *           awardedQuestions:{...}, completedCount, history }
+   *    총 10장: 시즌 1 Perfect Storm(beomgyu…) + 시즌 2 7TH YEAR(s2_beomgyu…)
+   *    추첨: 멤버 확률(범규40·태현25·수빈20·연준10·휴닝카이5) → 해당 멤버 시즌 1/2 선택
+   *          (한쪽 시즌만 미완성이면 그 시즌 70% · 완성 쪽 30%, 같으면 50/50)
+   *    완성 카드에 조각이 더 나오면 dup+1 · dup 4개 → ✨ 스페셜 업그레이드 / 🔁 원하는 카드 1조각 교환
+   * ===================================================================== */
+  const Poca = (function () {
+    const STORE_KEY = "study_lab_poca_v1";
+    const PER_CARD = 4;
+    const PIECE_EVERY = 20; // ★ 정답 20개 누적마다 포카 조각 1개
+    const DUP_UPGRADE_COST = 4;
+    const DUP_EXCHANGE_COST = 4;
+    const HISTORY_MAX = 120;
+    const SCHEMA_VERSION = 2;
+    const MEMBERS = [
+      { id: "beomgyu", name: "범규", grade: "N", cls: "n", prob: 40 },
+      { id: "taehyun", name: "태현", grade: "N+", cls: "np", prob: 25 },
+      { id: "soobin", name: "수빈", grade: "R", cls: "r", prob: 20 },
+      { id: "yeonjun", name: "연준", grade: "SR", cls: "sr", prob: 10 },
+      { id: "hueningkai", name: "휴닝카이", grade: "SSR", cls: "ssr", prob: 5 }
+    ];
+    const SEASONS = [
+      { id: "s1", tag: "S1", label: "시즌 1", title: "Perfect Storm", sub: "휴닝카이 핑머", imgPrefix: "", idPrefix: "" },
+      { id: "s2", tag: "S2", label: "시즌 2", title: "7TH YEAR", sub: "가시덤불에 잠시 바람이 멈췄을 때", imgPrefix: "s2-", idPrefix: "s2_" }
+    ];
+    const CARDS = [];
+    SEASONS.forEach(function (sea) {
+      MEMBERS.forEach(function (m) {
+        CARDS.push({
+          id: sea.idPrefix + m.id, member: m.id, name: m.name, grade: m.grade, cls: m.cls, prob: m.prob,
+          season: sea.id, seasonTag: sea.tag, seasonLabel: sea.label, seasonTitle: sea.title, seasonSub: sea.sub,
+          img: "assets/poca/" + sea.imgPrefix + m.id + ".webp"
+        });
+      });
+    });
+
+    function storage() {
+      try { return root.localStorage || null; } catch (e) { return null; }
+    }
+    function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+    function memberById(id) {
+      for (let i = 0; i < MEMBERS.length; i++) if (MEMBERS[i].id === id) return MEMBERS[i];
+      return null;
+    }
+    function cardById(id) {
+      const k = String(id == null ? "" : id);
+      for (let i = 0; i < CARDS.length; i++) if (CARDS[i].id === k) return CARDS[i];
+      return null;
+    }
+    function cardOf(memberId, season) {
+      return cardById((season === "s2" ? "s2_" : "") + memberId);
+    }
+    function clampRand(r) {
+      let x = (typeof r === "number" && isFinite(r)) ? r : Math.random();
+      if (x < 0) x = 0;
+      if (x >= 1) x = 0.9999999999;
+      return x;
+    }
+    function emptyState() {
+      const pieces = {}, dup = {};
+      CARDS.forEach(function (c) { pieces[c.id] = 0; dup[c.id] = 0; });
+      return { v: SCHEMA_VERSION, pieces: pieces, dup: dup, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    }
+    function pieceCount(st, card) {
+      if (!card) return 0;
+      return Math.max(0, Math.min(PER_CARD, Math.floor(Number(st.pieces[card.id]) || 0)));
+    }
+    function dupCountOf(st, card) {
+      if (!card) return 0;
+      return Math.max(0, Math.floor(Number(st.dup && st.dup[card.id]) || 0));
+    }
+    function isComplete(st, card) { return pieceCount(st, card) >= PER_CARD; }
+    function isSpecial(st, card) { return !!(card && st.special && st.special[card.id]); }
+    function totalPieces(st) { let n = 0; CARDS.forEach(function (c) { n += pieceCount(st, c) + dupCountOf(st, c); }); return n; }
+    function totalDup(st) { let n = 0; CARDS.forEach(function (c) { n += dupCountOf(st, c); }); return n; }
+    function totalCompleted(st) { let n = 0; CARDS.forEach(function (c) { if (isComplete(st, c)) n++; }); return n; }
+    function totalSpecial(st) { let n = 0; CARDS.forEach(function (c) { if (isComplete(st, c) && isSpecial(st, c)) n++; }); return n; }
+
+    function normalize(raw) {
+      const st = emptyState();
+      if (!raw || typeof raw !== "object") return st;
+      const srcPieces = (raw.pieces && typeof raw.pieces === "object") ? raw.pieces : {};
+      const srcDup = (raw.dup && typeof raw.dup === "object") ? raw.dup : {};
+      CARDS.forEach(function (c) {
+        let n = Math.max(0, Math.floor(Number(srcPieces[c.id]) || 0));
+        let d = Math.max(0, Math.floor(Number(srcDup[c.id]) || 0));
+        /* v1 마이그레이션: 4조각 초과분은 dup(여분 중복)으로 보존 */
+        if (n > PER_CARD) { d += n - PER_CARD; n = PER_CARD; }
+        st.pieces[c.id] = n;
+        st.dup[c.id] = d;
+      });
+      if (Array.isArray(raw.special)) {
+        raw.special.forEach(function (k) { const c = cardById(k); if (c && isComplete(st, c)) st.special[c.id] = true; });
+      } else if (raw.special && typeof raw.special === "object") {
+        Object.keys(raw.special).forEach(function (k) { const c = cardById(k); if (raw.special[k] && c && isComplete(st, c)) st.special[c.id] = true; });
+      }
+      if (Array.isArray(raw.awardedQuestions)) {
+        raw.awardedQuestions.forEach(function (k) { const c = String(k || "").trim().toUpperCase(); if (c) st.awardedQuestions[c] = {}; });
+      } else if (raw.awardedQuestions && typeof raw.awardedQuestions === "object") {
+        Object.keys(raw.awardedQuestions).forEach(function (k) {
+          const c = String(k || "").trim().toUpperCase();
+          if (c) st.awardedQuestions[c] = raw.awardedQuestions[k] === true ? {} : raw.awardedQuestions[k];
+        });
+      }
+      st.completedCount = totalCompleted(st);
+      if (Array.isArray(raw.history)) st.history = raw.history.slice(0, HISTORY_MAX);
+      return st;
+    }
+    function load() {
+      let raw = null;
+      try { const s = storage(); raw = s ? JSON.parse(s.getItem(STORE_KEY) || "null") : null; } catch (e) { raw = null; }
+      return normalize(raw);
+    }
+    function save(st) {
+      st.v = SCHEMA_VERSION;
+      st.completedCount = totalCompleted(st);
+      try { const s = storage(); if (s) s.setItem(STORE_KEY, JSON.stringify(st)); } catch (e) { /* 저장소 차단 → 메모리 유지 */ }
+    }
+    /* 확률 뽑기: [0,40) 범규 · [40,65) 태현 · [65,85) 수빈 · [85,95) 연준 · [95,100) 휴닝카이 */
+    function drawMember(rand) {
+      const roll = Math.floor(clampRand(rand) * 100);
+      let acc = 0;
+      for (let i = 0; i < MEMBERS.length; i++) {
+        acc += MEMBERS[i].prob;
+        if (roll < acc) return MEMBERS[i];
+      }
+      return MEMBERS[MEMBERS.length - 1];
+    }
+    /* 시즌 선택 — 한쪽 시즌만 미완성이면 그 시즌 70% · 완성 쪽 30%, 둘 다 같으면 50/50 */
+    function seasonBias(st, memberId) {
+      const d1 = isComplete(st, cardOf(memberId, "s1")), d2 = isComplete(st, cardOf(memberId, "s2"));
+      let pS2 = 0.5;
+      if (!d1 && d2) pS2 = 0.3;
+      else if (d1 && !d2) pS2 = 0.7;
+      return pS2;
+    }
+    function pickSeason(st, memberId, rand) {
+      const pS1 = Math.round((1 - seasonBias(st, memberId)) * 100);   // 시즌 1 확률(%): 50 또는 70/30
+      return Math.floor(clampRand(rand) * 100) < pS1 ? "s1" : "s2";
+    }
+    function engAwardedCount(st) {
+      let n = 0;
+      Object.keys((st && st.awardedQuestions) || {}).forEach(function (k) { if (/^ENG_STREAK_\d+$/.test(k)) n++; });
+      return n;
+    }
+    /* 조각 1개 지급(고유 키 ENG_STREAK_{n}) — study-lab 의 다른 키(SC101·KR101…)는 그대로 보존 */
+    function awardPiece(st, opts) {
+      const o = opts || {};
+      const now = (typeof o.now === "number" && isFinite(o.now)) ? o.now : Date.now();
+      let n = engAwardedCount(st) + 1;
+      let key = "ENG_STREAK_" + n;
+      while (hasOwn(st.awardedQuestions, key)) { n++; key = "ENG_STREAK_" + n; }
+      const m = drawMember(o.rand);
+      const season = pickSeason(st, m.id, o.seasonRand);
+      const card = cardOf(m.id, season);
+      const before = pieceCount(st, card);
+      const wasDone = before >= PER_CARD;
+      let completed = false, duplicate = false;
+      if (wasDone) {
+        st.dup[card.id] = dupCountOf(st, card) + 1;
+        duplicate = true;
+      } else {
+        st.pieces[card.id] = before + 1;
+        completed = st.pieces[card.id] >= PER_CARD;
+      }
+      st.awardedQuestions[key] = { member: m.id, card: card.id, season: season, at: now };
+      const piecesAfter = pieceCount(st, card);
+      const dupAfter = dupCountOf(st, card);
+      const rec = {
+        code: key, member: m.id, card: card.id, season: season, grade: m.grade,
+        total: piecesAfter, progress: piecesAfter, completed: completed,
+        duplicate: duplicate, dup: dupAfter, special: isSpecial(st, card), at: now
+      };
+      st.history.unshift(rec);
+      if (st.history.length > HISTORY_MAX) st.history.length = HISTORY_MAX;
+      st.completedCount = totalCompleted(st);
+      save(st);
+      return {
+        code: key, member: m.id, name: m.name, grade: m.grade, cls: m.cls, prob: m.prob,
+        card: card.id, season: card.season, seasonTag: card.seasonTag, seasonLabel: card.seasonLabel,
+        seasonTitle: card.seasonTitle, seasonSub: card.seasonSub, img: card.img,
+        total: piecesAfter, progress: piecesAfter, completed: completed,
+        duplicate: duplicate, dupCount: dupAfter, special: isSpecial(st, card),
+        completedCount: st.completedCount, totalSpecial: totalSpecial(st)
+      };
+    }
+    /* 정답 1개 누적: streak(0..19) → { streak: 새 값, piece: 지급 결과|null } */
+    function recordCorrect(streak, opts) {
+      let s = Math.floor(Number(streak) || 0);
+      s = ((s % PIECE_EVERY) + PIECE_EVERY) % PIECE_EVERY;
+      s += 1;
+      if (s >= PIECE_EVERY) {
+        const st = load();
+        const piece = awardPiece(st, opts);
+        return { streak: 0, piece: piece };
+      }
+      return { streak: s, piece: null };
+    }
+    /* ✨ 스페셜 홀로그램 업그레이드: 완성 카드 dup 4개 → special:true (study-lab 바인더와 같은 규칙) */
+    function upgradeSpecial(cardId, opts) {
+      const o = opts || {};
+      const st = load();
+      const card = cardById(cardId);
+      if (!card) return { ok: false, reason: "not_found" };
+      if (!isComplete(st, card)) return { ok: false, reason: "not_complete" };
+      if (isSpecial(st, card)) return { ok: false, reason: "already_special" };
+      const d = dupCountOf(st, card);
+      if (d < DUP_UPGRADE_COST) return { ok: false, reason: "not_enough_dup", need: DUP_UPGRADE_COST - d, dup: d };
+      st.dup[card.id] = d - DUP_UPGRADE_COST;
+      st.special[card.id] = true;
+      st.history.unshift({ type: "special", code: "스페셜", member: card.member, card: card.id, season: card.season, grade: card.grade, special: true, dup: st.dup[card.id], at: (typeof o.now === "number" ? o.now : Date.now()) });
+      if (st.history.length > HISTORY_MAX) st.history.length = HISTORY_MAX;
+      save(st);
+      return { ok: true, card: card.id, name: card.name, season: card.season, dupLeft: st.dup[card.id], specialCount: totalSpecial(st) };
+    }
+    /* 🔁 중복 조각 교환: 전체 dup 4개 → 원하는 카드 1조각 (미완성 pieces+1 · 완성 dup+1) */
+    function canExchange(st) { return totalDup(st) >= DUP_EXCHANGE_COST; }
+    function exchangeDup(targetId, opts) {
+      const o = opts || {};
+      const st = load();
+      const target = cardById(targetId);
+      if (!target) return { ok: false, reason: "not_found" };
+      const have = totalDup(st);
+      if (have < DUP_EXCHANGE_COST) return { ok: false, reason: "not_enough_dup", need: DUP_EXCHANGE_COST - have, dup: have };
+      let need = DUP_EXCHANGE_COST;
+      const deducted = [];
+      const order = CARDS.slice().sort(function (a, b) { return dupCountOf(st, b) - dupCountOf(st, a); });
+      for (let i = 0; i < order.length && need > 0; i++) {
+        const c = order[i];
+        const d = dupCountOf(st, c);
+        if (d <= 0) continue;
+        const take = Math.min(d, need);
+        st.dup[c.id] = d - take;
+        need -= take;
+        deducted.push({ card: c.id, n: take });
+      }
+      let completed = false, duplicate = false;
+      if (!isComplete(st, target)) {
+        st.pieces[target.id] = pieceCount(st, target) + 1;
+        completed = st.pieces[target.id] >= PER_CARD;
+      } else {
+        st.dup[target.id] = dupCountOf(st, target) + 1;
+        duplicate = true;
+      }
+      const now = (typeof o.now === "number" && isFinite(o.now)) ? o.now : Date.now();
+      st.history.unshift({ type: "exchange", code: "교환", member: target.member, card: target.id, season: target.season, grade: target.grade, total: pieceCount(st, target), progress: pieceCount(st, target), completed: completed, duplicate: duplicate, dup: dupCountOf(st, target), at: now });
+      if (st.history.length > HISTORY_MAX) st.history.length = HISTORY_MAX;
+      st.completedCount = totalCompleted(st);
+      save(st);
+      return { ok: true, target: target.id, name: target.name, season: target.season, seasonTag: target.seasonTag, pieces: pieceCount(st, target), completed: completed, duplicate: duplicate, dupCount: dupCountOf(st, target), deducted: deducted, totalDupLeft: totalDup(st), completedCount: st.completedCount };
+    }
+    function isSpecialCard(cardId) {
+      const st = load();
+      const c = cardById(cardId);
+      return !!(c && isComplete(st, c) && isSpecial(st, c));
+    }
+    function summary() {
+      const st = load();
+      return { pieces: totalPieces(st), completed: totalCompleted(st), special: totalSpecial(st), dup: totalDup(st), engAwarded: engAwardedCount(st), awardedTotal: Object.keys(st.awardedQuestions || {}).length };
+    }
+
+    return {
+      STORE_KEY: STORE_KEY, PER_CARD: PER_CARD, PIECE_EVERY: PIECE_EVERY,
+      DUP_UPGRADE_COST: DUP_UPGRADE_COST, DUP_EXCHANGE_COST: DUP_EXCHANGE_COST, SCHEMA_VERSION: SCHEMA_VERSION,
+      MEMBERS: MEMBERS, SEASONS: SEASONS, CARDS: CARDS,
+      memberById: memberById, cardById: cardById, cardOf: cardOf,
+      normalize: normalize, load: load, save: save, drawMember: drawMember, seasonBias: seasonBias, pickSeason: pickSeason,
+      awardPiece: awardPiece, recordCorrect: recordCorrect, upgradeSpecial: upgradeSpecial, exchangeDup: exchangeDup,
+      canExchange: canExchange, isSpecialCard: isSpecialCard, summary: summary, engAwardedCount: engAwardedCount,
+      emptyState: emptyState, totalPieces: totalPieces, totalCompleted: totalCompleted, totalSpecial: totalSpecial, totalDup: totalDup
+    };
+  })();
+
+  /* Node 단위 테스트용 내보내기 (브라우저에서는 window.VocabCore) */
+  root.VocabCore = { FSRS: FSRS, Plan: Plan, Poca: Poca, _util: { clamp: clamp, parseDateStr: parseDateStr, dateStr: dateStr, startOfDay: startOfDay, fmtInterval: fmtInterval, levenshtein: levenshtein, shuffle: shuffle } };
+  if (typeof module !== "undefined" && module.exports) module.exports = root.VocabCore;
+  if (typeof document === "undefined") return; // Node에서는 여기까지
+
+  /* =====================================================================
+   * 4. 앱 상태 · 상수
+   * ===================================================================== */
+  const APP_KEY = "omr_vocab_v1";
+  const STUDY_LAB_URL = "https://junhojay0102.github.io/study-lab/";
+  const MODE_NAMES = { flash: "플래시카드", quiz: "4지선다", cloze: "예문 빈칸", spell: "받아쓰기", blinker: "깜빡이", exam: "실전 모의시험" };
+  const TYPE_NAMES = { en2ko: "4지선다 영→한", ko2en: "4지선다 한→영", cloze: "예문 빈칸", spell: "받아쓰기" };
+
+  /* =====================================================================
+   * 4.5 공부 시간 트래킹 + 🎬 자컨 상영관(공부 보상 시청권) — study-lab 과 같은 study_lab_time_v1 공유
+   *   · 단어 세션(플래시카드·퀴즈·빈칸·받아쓰기·깜빡이·모의시험)이 보이고 최근 5분 안에 입력이 있을 때만 5초 틱으로 센다.
+   *   · 서버 상영관 → 공부 화면 복귀 링크(?bucket_reset=N&spent_seq=N)로 저금통 0분 리셋을 적용한다.
+   * ===================================================================== */
+  const REWARD_URL = "http://151.145.74.100:5000/study/reward/";
+  const TIME_KEY = "study_lab_time_v1";
+  const TimeReward = (function () {
+    const CARDS_PER_TICKET = 5, CARDS_TOTAL = 10;
+    const TICK_MS = 5000, MAX_TICK_MS = 15000, IDLE_CAP_MS = 5 * 60 * 1000, MARK_THROTTLE_MS = 800;
+    let carryMs = 0, lastMarkAt = 0;
+    let lastTick = Date.now();
+    let st = load();
+    function defaults() { return { v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0, last_active: 0, updated_at: 0 }; }
+    function load() {
+      let raw = null;
+      try { raw = JSON.parse(localStorage.getItem(TIME_KEY) || "null"); } catch (e) { raw = null; }
+      const d = defaults();
+      if (raw && typeof raw === "object") {
+        d.total_seconds = Math.max(0, Math.floor(Number(raw.total_seconds) || 0));
+        d.bucket_seconds = Math.min(d.total_seconds, Math.max(0, Math.floor(Number(raw.bucket_seconds) || 0)));
+        d.reset_seq = Math.max(0, Math.floor(Number(raw.reset_seq) || 0));
+        d.spent_seq = Math.max(0, Math.floor(Number(raw.spent_seq) || 0));
+        d.last_active = Math.max(0, Math.floor(Number(raw.last_active) || 0));
+        d.updated_at = Math.max(0, Math.floor(Number(raw.updated_at) || 0));
+      }
+      return d;
+    }
+    function save() { st.updated_at = Date.now(); try { localStorage.setItem(TIME_KEY, JSON.stringify(st)); } catch (e) { /* 저장소 차단 */ } }
+    function studying() { const v = App.ui && App.ui.view; return v === "session" || v === "exam" || v === "blinker"; }
+    function commit(allowHidden) {
+      const now = Date.now();
+      const delta = Math.min(Math.max(0, now - lastTick), MAX_TICK_MS);
+      lastTick = now;
+      if (delta <= 0) return;
+      if (document.visibilityState && document.visibilityState !== "visible" && !allowHidden) return;
+      if (!studying()) return;
+      if (now - st.last_active > IDLE_CAP_MS) return;
+      carryMs += delta;
+      const sec = Math.floor(carryMs / 1000);
+      if (sec > 0) {
+        carryMs -= sec * 1000;
+        st.total_seconds += sec;
+        st.bucket_seconds = Math.min(st.total_seconds, st.bucket_seconds + sec);
+        save();
+      }
+    }
+    function markActive() { const now = Date.now(); if (now - lastMarkAt < MARK_THROTTLE_MS) return; lastMarkAt = now; st.last_active = now; }
+    function applyUrlParams() {
+      let p = null;
+      try { p = new URLSearchParams(location.search); } catch (e) { p = null; }
+      if (!p) return;
+      let changed = false;
+      if (p.has("bucket_reset")) {
+        const n = Math.max(0, parseInt(p.get("bucket_reset"), 10) || 0);
+        if (n > st.reset_seq) { st.reset_seq = n; st.bucket_seconds = 0; changed = true; }
+        if (p.has("spent_seq")) {
+          const s1 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
+          if (s1 > st.spent_seq) { st.spent_seq = s1; changed = true; }
+        } else if (n > st.spent_seq) { st.spent_seq = n; changed = true; }
+        p.delete("bucket_reset"); p.delete("spent_seq");
+      } else if (p.has("spent_seq")) {
+        const s2 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
+        if (s2 > st.spent_seq) { st.spent_seq = s2; changed = true; }
+        p.delete("spent_seq");
+      } else {
+        return;
+      }
+      if (changed) save();
+      let qs = "";
+      try { qs = p.toString(); } catch (e) { qs = ""; }
+      try { history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + (location.hash || "")); } catch (e) { /* */ }
+    }
+    function ticketInfo(completed) {
+      const c = Math.max(0, Math.floor(Number(completed) || 0));
+      const earned = Math.floor(c / CARDS_PER_TICKET);
+      const spent = Math.max(0, st.spent_seq || 0);
+      return { completed: c, total: CARDS_TOTAL, earned: earned, spent: spent, balance: Math.max(0, earned - spent) };
+    }
+    function rewardLinkURL(completed) {
+      const p = new URLSearchParams();
+      p.set("cards", String(Math.max(0, Math.floor(Number(completed) || 0))));
+      p.set("study", String(Math.floor(st.total_seconds)));
+      p.set("bucket", String(Math.floor(st.bucket_seconds)));
+      p.set("seq", String(st.reset_seq));
+      return REWARD_URL + "?" + p.toString();
+    }
+    function fmtStudy(sec) {
+      const m = Math.max(0, Math.floor(Number(sec || 0) / 60));
+      const h = Math.floor(m / 60), mm = m % 60;
+      return h > 0 ? (h + "시간 " + mm + "분") : (mm + "분");
+    }
+    function init() {
+      applyUrlParams();
+      const evs = ["pointerdown", "keydown", "touchstart", "wheel", "scroll", "input", "change"];
+      for (let i = 0; i < evs.length; i++) {
+        try { document.addEventListener(evs[i], markActive, { passive: true, capture: true }); } catch (e) { document.addEventListener(evs[i], markActive, true); }
+      }
+      document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") commit(true); else lastTick = Date.now(); });
+      window.addEventListener("pagehide", function () { commit(true); });
+      setInterval(function () { commit(false); }, TICK_MS);
+    }
+    init();
+    return {
+      KEY: TIME_KEY, REWARD_URL: REWARD_URL,
+      getState: function () { return JSON.parse(JSON.stringify(st)); },
+      ticketInfo: ticketInfo, ticketBalance: function (completed) { return ticketInfo(completed).balance; },
+      rewardLinkURL: rewardLinkURL, applyUrlParams: applyUrlParams, fmtStudy: fmtStudy
+    };
+  })();
+
+  const App = {
+    data: null, loadError: null,
+    sets: [], cardMap: {}, allCards: [],
+    state: null,
+    ui: {
+      tab: "home", view: "home",
+      session: null, exam: null, blinker: null,
+      examSetupCount: "20",
+      awardQueue: [], award: null, modal: null,
+      _lastView: null
+    }
+  };
+
+  function defaultState() {
+    return {
+      v: 1, examDate: "", selected: [], cards: {}, customSets: [],
+      poca: { streak: 0 },
+      pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
+      stats: { answered: 0, correct: 0 }
+    };
+  }
+  function loadState() {
+    const def = defaultState();
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(APP_KEY) || "null"); } catch (e) { raw = null; }
+    if (!raw || typeof raw !== "object") return def;
+    def.examDate = typeof raw.examDate === "string" ? raw.examDate : "";
+    def.selected = Array.isArray(raw.selected) ? raw.selected.filter(function (x) { return typeof x === "string"; }) : [];
+    def.cards = (raw.cards && typeof raw.cards === "object") ? raw.cards : {};
+    def.customSets = Array.isArray(raw.customSets) ? raw.customSets : [];
+    const streak = Math.floor(Number(raw.poca && raw.poca.streak) || 0);
+    def.poca = { streak: clamp(streak, 0, Poca.PIECE_EVERY - 1) };
+    if (raw.pref && typeof raw.pref === "object") Object.assign(def.pref, raw.pref);
+    if (raw.stats && typeof raw.stats === "object") Object.assign(def.stats, raw.stats);
+    return def;
+  }
+  function saveState() {
+    try { localStorage.setItem(APP_KEY, JSON.stringify(App.state)); } catch (e) { /* 저장소 차단 */ }
+  }
+
+  /* ── 토스트 ── */
+  let toastTimer = null;
+  function toast(msg) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 1900);
+  }
+
+  /* ── 인덱스 ── */
+  function rebuildIndex() {
+    const builtin = (App.data && Array.isArray(App.data.sets) ? App.data.sets : []).map(function (s) {
+      if (!s._annotated) {
+        s.cards.forEach(function (c) { c.setId = s.id; c.setName = s.name; c.setDay = s.day; c.custom = false; });
+        s._annotated = true;
+      }
+      return s;
+    });
+    const custom = (App.state.customSets || []).map(function (s) {
+      s.custom = true;
+      (s.cards || []).forEach(function (c) { c.setId = s.id; c.setName = s.name; c.custom = true; });
+      return s;
+    });
+    App.sets = builtin.concat(custom);
+    App.cardMap = {}; App.allCards = [];
+    App.sets.forEach(function (s) {
+      s.cardCount = (s.cards || []).length;
+      s.cards.forEach(function (c) { App.cardMap[c.id] = c; App.allCards.push(c); });
+    });
+  }
+  function selectedSets() { return App.sets.filter(function (s) { return App.state.selected.indexOf(s.id) >= 0; }); }
+  function selectedCards() {
+    const out = [];
+    selectedSets().forEach(function (s) { (s.cards || []).forEach(function (c) { out.push(c); }); });
+    return out;
+  }
+  function recOf(card) {
+    const r = App.state.cards[card.id];
+    return Object.assign({ id: card.id }, r || {});
+  }
+  function selectedRecs() { return selectedCards().map(recOf); }
+  function examRefAt(now) {
+    const ms = parseDateStr(App.state.examDate);
+    if (ms == null) return null;
+    return ms >= startOfDay(now) ? ms : null;
+  }
+  function gradeCard(card, g) {
+    const now = Date.now();
+    const prev = App.state.cards[card.id] || null;
+    const next = FSRS.grade(prev, g, now, examRefAt(now));
+    App.state.cards[card.id] = next;
+    saveState();
+    return next;
+  }
+
+  /* =====================================================================
+   * 5. 포카(조각) 연동 — 상단 진행 바 · 획득 팝업
+   * ===================================================================== */
+  function noteAnswer(correct) {
+    App.state.stats.answered = (App.state.stats.answered || 0) + 1;
+    if (correct) {
+      App.state.stats.correct = (App.state.stats.correct || 0) + 1;
+      const r = Poca.recordCorrect(App.state.poca.streak);
+      App.state.poca.streak = r.streak;
+      if (r.piece) enqueueAward(r.piece);
+    }
+    saveState();
+    renderPocaStrip();
+  }
+  function enqueueAward(piece) {
+    App.ui.awardQueue.push(piece);
+    if (!App.ui.award) showNextAward();
+    else renderModals();
+  }
+  function showNextAward() {
+    App.ui.award = App.ui.awardQueue.length ? App.ui.awardQueue.shift() : null;
+    renderModals();
+  }
+  function closeAward() {
+    App.ui.award = null;
+    showNextAward();
+  }
+  function renderPocaStrip() {
+    const el = document.getElementById("pocaStrip");
+    if (!el || !App.state) return;
+    const streak = App.state.poca.streak || 0;
+    const pct = Math.round(streak / Poca.PIECE_EVERY * 100);
+    const sum = Poca.summary();
+    const tin = TimeReward.ticketInfo(sum.completed);
+    el.className = "poca-strip";
+    el.innerHTML =
+      '<span class="ps-label">🃏 포카 조각까지</span>' +
+      '<span class="ps-count">' + streak + '/' + Poca.PIECE_EVERY + '</span>' +
+      '<span class="ps-bar" aria-hidden="true"><i style="width:' + pct + '%"></i></span>' +
+      '<a class="ps-binder" href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener">바인더 ' + sum.completed + '장' + (sum.special ? ' ★' + sum.special : '') + ' →</a>' +
+      '<a class="ps-reward" href="' + TimeReward.rewardLinkURL(sum.completed) + '" aria-label="시크릿 자컨 상영관 열기 — 영상 시청권 ' + tin.balance + '장">🎬 영상 시청권 ' + tin.balance + '장 · 상영관 →</a>';
+  }
+  function awardModalHTML(a) {
+    const card = Poca.cardById(a.card) || Poca.cardOf(a.member, a.season || "s1") || Poca.memberById(a.member);
+    if (!card) return "";
+    const justDone = !!a.completed;
+    const dupGained = !!a.duplicate;
+    const sp = !!a.special && (justDone || dupGained || Poca.isSpecialCard(card.id));
+    const lit = justDone || dupGained ? 4 : a.progress;
+    const fresh = justDone ? 3 : dupGained ? -1 : a.progress - 1;
+    const seasonTag = card.seasonTag || (card.season === "s2" ? "S2" : "S1");
+    const seasonName = (card.seasonLabel || (card.season === "s2" ? "시즌 2" : "시즌 1")) + " · " + (card.seasonTitle || (card.season === "s2" ? "7TH YEAR" : "Perfect Storm"));
+    let cells = "";
+    for (let i = 0; i < 4; i++) {
+      const open = i < lit;
+      cells += '<span class="aw-cell q' + i + (open ? ' open' : '') + (i === fresh ? ' fresh' : '') + '">' + (open ? "" : "🔒") + '</span>';
+    }
+    let dots = "";
+    for (let i = 0; i < 4; i++) dots += '<i class="' + (i < lit ? "on" : "") + '"></i>';
+    const kicker = justDone ? "🎊 포카 완성!" : dupGained ? "✨ 여분 중복 조각!" : "🎉 새 포카 조각!";
+    const progText = justDone ? "완성! 4/4" : dupGained ? ("여분 중복 +1 · 총 " + a.dupCount + "개") : (a.progress + "/4 조각");
+    const subText = justDone
+      ? "완성 카드로 도감 등록! 여분 중복 조각 +1! 4개 모으면 스페셜 업그레이드 or 교환"
+      : dupGained
+        ? (a.dupCount >= 4 ? "여분 중복 " + a.dupCount + "개 — 4개 모았어! ✨ 스페셜 업그레이드 or 🔁 교환 가능!" : "여분 중복 조각 +1! 4개 모으면 ✨ 스페셜 업그레이드 or 🔁 교환")
+        : "다음 조각까지 " + (4 - a.progress) + "개 · 완성 카드에서 여분 중복 조각 +1! 4개 모으면 스페셜 업그레이드 or 교환";
+    const banner = justDone
+      ? '✦ 4조각을 모아 <b>' + esc(card.name) + '</b> ' + esc(seasonTag) + ' 포카 1장 완성! ✦'
+      : dupGained ? '여분 중복 조각 +1! 4개 모으면 ✨ 스페셜 업그레이드 or 🔁 교환' : "";
+    return '<div class="modal-ov" data-act="awardBg">' +
+      '<div class="modal award-modal g-' + card.cls + (dupGained ? " is-duplicate" : "") + (sp ? " is-special" : "") + '" role="dialog" aria-modal="true" aria-label="포카 조각 획득" style="--poca-img:url(\'' + card.img + '\')">' +
+      '<div class="aw-kicker">' + kicker + '</div>' +
+      '<div class="aw-season"><span class="aw-season-chip ' + card.season + '">' + esc(seasonTag) + '</span> ' + esc(seasonName) + '</div>' +
+      '<div class="aw-art' + (justDone || dupGained ? " complete" : "") + (sp ? " special" : "") + '" aria-hidden="true">' + cells + (justDone || dupGained ? '<span class="aw-holo"></span>' : "") + (sp ? '<span class="aw-special-badge">★ SPECIAL</span>' : "") + '</div>' +
+      '<div class="aw-name">' + esc(card.name) + '<span class="aw-grade">' + esc(card.grade) + '</span></div>' +
+      '<div class="aw-meta">출현 확률 ' + card.prob + '% · ' + esc(a.code) + ' 보상</div>' +
+      '<div class="aw-prog' + (justDone ? " done" : "") + '">' + progText + '</div>' +
+      '<div class="aw-dots" aria-hidden="true">' + dots + '</div>' +
+      '<div class="aw-sub">' + subText + '</div>' +
+      (banner ? '<div class="aw-banner">' + banner + '</div>' : "") +
+      '<div class="aw-actions">' +
+      '<a class="btn ghost small" href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener">🃏 study-lab 바인더</a>' +
+      '<button class="btn primary small" data-act="closeAward">계속 풀기</button>' +
+      '</div></div></div>';
+  }
+
+  /* =====================================================================
+   * 6. 문제 생성 헬퍼
+   * ===================================================================== */
+  function meaningText(c) { return c.meaning || c.core || c.word; }
+  function quizPool(card) {
+    let pool = selectedCards().filter(function (c) { return c.id !== card.id; });
+    if (pool.length < 3) pool = App.allCards.filter(function (c) { return c.id !== card.id; });
+    return pool;
+  }
+  function buildOptions(card, dir, pool) {
+    const correctText = dir === "ko2en" ? card.word : meaningText(card);
+    const seen = {}; seen[correctText] = 1;
+    const chosen = [];
+    const list = shuffle(pool || quizPool(card));
+    const prefer = dir === "en2ko" && card.pos ? list.filter(function (c) { return c.pos === card.pos; }) : [];
+    function take(arr) {
+      for (let i = 0; i < arr.length && chosen.length < 3; i++) {
+        const c = arr[i];
+        if (c.id === card.id) continue;
+        const t = dir === "ko2en" ? c.word : meaningText(c);
+        if (!t || seen[t]) continue;
+        seen[t] = 1; chosen.push(t);
+      }
+    }
+    take(prefer);
+    if (chosen.length < 3) take(list);
+    if (chosen.length < 3) take(shuffle(App.allCards.filter(function (c) { return c.id !== card.id; })));
+    const opts = chosen.slice(0, 3).map(function (t) { return { text: t, correct: false }; });
+    opts.push({ text: correctText, correct: true });
+    return shuffle(opts);
+  }
+  function buildClozeOptions(card, pool) {
+    const correctText = card.target || card.word;
+    const seen = {}; seen[String(correctText).toLowerCase()] = 1;
+    const chosen = [];
+    const list = shuffle((pool || quizPool(card)).concat(App.allCards));
+    for (let i = 0; i < list.length && chosen.length < 3; i++) {
+      const c = list[i];
+      if (c.id === card.id) continue;
+      const t = c.target || c.word;
+      if (!t || seen[String(t).toLowerCase()]) continue;
+      seen[String(t).toLowerCase()] = 1; chosen.push(t);
+    }
+    const opts = chosen.map(function (t) { return { text: t, correct: false }; });
+    opts.push({ text: correctText, correct: true });
+    return shuffle(opts);
+  }
+  function maskExample(card) {
+    const ex = card.example || "";
+    const t = card.target || card.word || "";
+    if (!ex) return "______";
+    try {
+      const re = new RegExp("\\b" + escapeReg(t) + "\\b", "i");
+      if (re.test(ex)) return ex.replace(re, "______");
+      const re2 = new RegExp("\\b" + escapeReg(card.word || t) + "[a-z]*\\b", "i");
+      if (re2.test(ex)) return ex.replace(re2, "______");
+    } catch (e) { /* ignore */ }
+    return ex + " ( ______ )";
+  }
+  function highlightExample(card) {
+    const ex = esc(card.example || "");
+    const t = card.target || card.word || "";
+    if (!ex || !t) return ex;
+    try {
+      const re = new RegExp("\\b" + escapeReg(t) + "\\b", "i");
+      if (re.test(ex)) return ex.replace(re, function (m) { return "<b>" + m + "</b>"; });
+      const re2 = new RegExp("\\b" + escapeReg(card.word || t) + "[a-z]*\\b", "i");
+      if (re2.test(ex)) return ex.replace(re2, function (m) { return "<b>" + m + "</b>"; });
+    } catch (e) { /* ignore */ }
+    return ex;
+  }
+  function meaningTagsHTML(card) {
+    let h = "";
+    if (card.syn && card.syn.length) h += card.syn.map(function (s) { return '<span class="tag">= ' + esc(s) + '</span>'; }).join("");
+    if (card.ant && card.ant.length) h += card.ant.map(function (a) {
+      const w = typeof a === "string" ? a : a.word;
+      const g = typeof a === "string" ? "" : (a.gloss || "");
+      return '<span class="tag ant">↔ ' + esc(w) + (g ? " (" + esc(g) + ")" : "") + '</span>';
+    }).join("");
+    return h;
+  }
+  function detailHTML(card, extra) {
+    let h = '<div class="fb-row"><span class="fb-label">뜻</span><b>' + esc(card.meaning) + '</b></div>';
+    const tags = meaningTagsHTML(card);
+    if (tags) h += '<div class="fc-tags" style="justify-content:flex-start">' + tags + '</div>';
+    if (extra) h += '<div class="fb-row">' + extra + '</div>';
+    if (card.example) h += '<div class="fb-row fb-ex"><span class="fb-label">예문</span>' + highlightExample(card) + '<div class="fc-exko">' + esc(card.exampleKo || "") + '</div></div>';
+    else if (card.exampleKo) h += '<div class="fb-row"><span class="fb-label">해석</span>' + esc(card.exampleKo) + '</div>';
+    return h;
+  }
+  function normStr(s, ci) { s = String(s == null ? "" : s).trim(); return ci ? s.toLowerCase() : s; }
+  function checkSpelling(card, val) {
+    const pref = App.state.pref || {};
+    const ci = pref.caseInsensitive !== false;
+    const v = normStr(val, ci), w = normStr(card.word, ci);
+    if (!v) return { correct: false };
+    if (v === w) return { correct: true };
+    if (pref.typo && w.length >= 4 && Math.abs(v.length - w.length) <= 1 && levenshtein(v, w) <= 1) return { correct: true, typo: true };
+    return { correct: false };
+  }
+  function checkClozeTyped(card, val) {
+    const pref = App.state.pref || {};
+    const ci = pref.caseInsensitive !== false;
+    const v = normStr(val, ci);
+    if (!v) return { correct: false };
+    const targets = [card.target, card.word].filter(Boolean);
+    for (let i = 0; i < targets.length; i++) {
+      if (normStr(targets[i], ci) === v) {
+        const baseOnly = card.target && card.word && normStr(card.target, ci) !== normStr(card.word, ci) && normStr(card.target, ci) !== v;
+        return { correct: true, base: !!baseOnly };
+      }
+    }
+    if (pref.typo) {
+      for (let i = 0; i < targets.length; i++) {
+        const t = normStr(targets[i], ci);
+        if (t.length >= 4 && Math.abs(v.length - t.length) <= 1 && levenshtein(v, t) <= 1) return { correct: true, typo: true };
+      }
+    }
+    return { correct: false };
+  }
+
+  /* =====================================================================
+   * 7. 세션(플래시카드 · 4지선다 · 예문 빈칸 · 받아쓰기)
+   * ===================================================================== */
+  function makeSession(mode, ids, opts) {
+    const o = opts || {};
+    return {
+      mode: mode, queue: ids.slice(), idx: 0,
+      revealed: false, picked: null, answered: false, correct: false,
+      correctCount: 0, wrongCount: 0, wrongIds: [], record: [],
+      showHint: false, firstHint: false, answerInput: "", typedNote: "",
+      options: null, prompt: null,
+      clozeInput: (App.state.pref.clozeInput === "type") ? "type" : "mc",
+      title: o.title || MODE_NAMES[mode] || "학습",
+      source: o.source || "all",
+      finished: false
+    };
+  }
+  function currentCard(s) { return s && s.queue && s.queue[s.idx] != null ? App.cardMap[s.queue[s.idx]] : null; }
+  function buildQuestion(s) {
+    const card = currentCard(s);
+    s.revealed = false; s.picked = null; s.answered = false; s.correct = false;
+    s.showHint = false; s.firstHint = false; s.answerInput = ""; s.typedNote = "";
+    s.options = null; s.prompt = null;
+    if (!card) return;
+    if (s.mode === "quiz") {
+      const dir = App.state.pref.quizDir === "ko2en" ? "ko2en" : "en2ko";
+      s.prompt = { dir: dir };
+      s.options = buildOptions(card, dir, quizPool(card));
+    } else if (s.mode === "cloze") {
+      if (s.clozeInput === "type") s.prompt = { type: "type" };
+      else { s.prompt = { type: "mc" }; s.options = buildClozeOptions(card, quizPool(card)); }
+    } else if (s.mode === "spell") {
+      s.prompt = { type: "spell" };
+    }
+  }
+  function startSession(mode, ids, opts) {
+    stopBlinker(); stopExamTimer();
+    if (!ids || !ids.length) { toast("학습할 단어가 없어요. DAY를 먼저 체크해 주세요."); return; }
+    const s = makeSession(mode, ids, opts);
+    App.ui.session = s; App.ui.exam = null;
+    App.ui.view = "session"; App.ui.tab = "learn";
+    buildQuestion(s);
+    render();
+    window.scrollTo(0, 0);
+  }
+  function sessionNext() {
+    const s = App.ui.session; if (!s) return;
+    s.idx++;
+    if (s.idx >= s.queue.length) { s.finished = true; render(); window.scrollTo(0, 0); return; }
+    buildQuestion(s);
+    render();
+    window.scrollTo(0, 0);
+  }
+  function finishAnswer(s, card, correct, picked) {
+    if (s.answered) return;
+    s.answered = true; s.correct = correct; s.picked = picked;
+    if (correct) s.correctCount++;
+    else { s.wrongCount++; if (s.wrongIds.indexOf(card.id) < 0) s.wrongIds.push(card.id); }
+    s.record.push({ cardId: card.id, correct: correct });
+    gradeCard(card, correct ? 3 : 1);
+    noteAnswer(correct);
+    render();
+  }
+  function pickOption(i) {
+    const s = App.ui.session; if (!s || s.answered || !s.options) return;
+    const card = currentCard(s); const opt = s.options[i];
+    if (!card || !opt) return;
+    finishAnswer(s, card, !!opt.correct, i);
+  }
+  function submitTyped() {
+    const s = App.ui.session; if (!s || s.answered) return;
+    const card = currentCard(s); if (!card) return;
+    const val = s.answerInput || "";
+    if (!String(val).trim()) { toast("철자를 입력해 주세요"); return; }
+    let res;
+    if (s.mode === "spell") res = checkSpelling(card, val);
+    else res = checkClozeTyped(card, val);
+    s.typedNote = "";
+    if (res.correct) {
+      if (res.typo) s.typedNote = "오타 1글자 허용으로 정답 처리 — 철자를 다시 확인해요!";
+      else if (res.base) s.typedNote = "기본형 정답 인정 — 빈칸의 실제 형태: " + (card.target || card.word);
+    }
+    finishAnswer(s, card, res.correct, null);
+  }
+  function flashGrade(g) {
+    const s = App.ui.session; if (!s || s.mode !== "flash") return;
+    const card = currentCard(s); if (!card) return;
+    const now = Date.now();
+    const next = gradeCard(card, g);
+    const correct = g >= 3;
+    if (correct) s.correctCount++;
+    else { s.wrongCount++; if (s.wrongIds.indexOf(card.id) < 0) s.wrongIds.push(card.id); }
+    s.record.push({ cardId: card.id, correct: correct, g: g });
+    const examStart = examRefAt(now);
+    let dueTxt;
+    if (examStart && next.due >= examStart - 1) dueTxt = "시험 전";
+    else dueTxt = fmtInterval((next.due - now) / DAY) + " 후";
+    s.idx++;
+    if (s.idx >= s.queue.length) { s.finished = true; render(); window.scrollTo(0, 0); return; }
+    s.revealed = false;
+    render();
+    toast(card.word + " · 다음 복습 " + dueTxt);
+  }
+  function startPlan() {
+    const now = Date.now();
+    const recs = selectedRecs();
+    if (!recs.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
+    const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const ids = Plan.todayQueue(recs, plan, now);
+    if (!ids.length) {
+      if (plan.focus === "dday" || plan.focus === "d1" || plan.mastered >= plan.total) toast("🎉 오늘 할 복습·새 단어가 없어요! 모든 단어가 95%+예요.");
+      else toast("오늘 플랜으로 할 단어가 없어요. 시험일을 확인해 주세요.");
+      return;
+    }
+    let title = "오늘의 플랜";
+    if (plan.focus === "d1") title = "D-1 약점 압축 스캔";
+    else if (plan.focus === "dday") title = "D-DAY 최종 스캔";
+    startSession("flash", ids, { title: title, source: "plan" });
+  }
+  function startMode(mode) {
+    if (mode === "exam") { goTab("exam"); return; }
+    if (mode === "blinker") { startBlinkerSetup(); return; }
+    const cards = selectedCards();
+    if (!cards.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
+    let ids = cards.map(function (c) { return c.id; });
+    if (mode === "flash") {
+      const now = Date.now();
+      ids = Plan.priorityOrder(ids, buildStateMap(cards), now, examRefAt(now));
+    } else if (mode === "cloze") {
+      const withEx = cards.filter(function (c) { return !!c.example; });
+      if (!withEx.length) { toast("예문이 있는 단어가 없어 빈칸 모드를 시작할 수 없어요."); return; }
+      if (withEx.length < cards.length) toast("예문이 없는 " + (cards.length - withEx.length) + "개는 빈칸 모드에서 제외돼요.");
+      ids = shuffle(withEx.map(function (c) { return c.id; }));
+    } else {
+      ids = shuffle(ids);
+    }
+    startSession(mode, ids, { title: MODE_NAMES[mode] });
+  }
+  function buildStateMap(cards) {
+    const m = {};
+    cards.forEach(function (c) { m[c.id] = App.state.cards[c.id] || {}; });
+    return m;
+  }
+
+  /* =====================================================================
+   * 8. 실전 모의시험
+   * ===================================================================== */
+  function buildExamQuestions(cards) {
+    const types = ["en2ko", "cloze", "spell", "ko2en"];
+    return cards.map(function (card, i) {
+      let type = types[i % types.length];
+      if (type === "cloze" && !card.example) type = "en2ko";
+      const q = { cardId: card.id, type: type, options: null, correctAnswer: "" };
+      if (type === "en2ko") { q.options = buildOptions(card, "en2ko", quizPool(card)); q.correctAnswer = meaningText(card); }
+      else if (type === "ko2en") { q.options = buildOptions(card, "ko2en", quizPool(card)); q.correctAnswer = card.word; }
+      else if (type === "cloze") { q.options = buildClozeOptions(card, quizPool(card)); q.correctAnswer = card.target || card.word; }
+      else { q.correctAnswer = card.word; }
+      return q;
+    });
+  }
+  let examTimerId = null;
+  function startExamTimer() {
+    stopExamTimer();
+    examTimerId = setInterval(function () {
+      const ex = App.ui.exam;
+      if (!ex || ex.finished) { stopExamTimer(); return; }
+      const el = document.getElementById("examTimer");
+      if (el) el.textContent = fmtDur(Date.now() - ex.startedAt);
+    }, 500);
+  }
+  function stopExamTimer() { if (examTimerId) { clearInterval(examTimerId); examTimerId = null; } }
+  function startExamFromCards(cards, title) {
+    stopBlinker();
+    const qs = buildExamQuestions(cards);
+    App.ui.session = null;
+    App.ui.exam = {
+      questions: qs, answers: {}, idx: 0, picked: null, input: "",
+      startedAt: Date.now(), finished: false, result: null, title: title || "실전 모의시험"
+    };
+    App.ui.view = "exam"; App.ui.tab = "exam";
+    startExamTimer();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function startExamFromSetup() {
+    const cards = selectedCards();
+    if (!cards.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
+    const c = App.ui.examSetupCount;
+    const n = c === "all" ? cards.length : Math.min(Number(c) || 20, cards.length);
+    const picked = shuffle(cards).slice(0, n);
+    startExamFromCards(picked, "실전 모의시험");
+  }
+  function examPick(i) {
+    const ex = App.ui.exam; if (!ex || ex.finished) return;
+    ex.picked = i;
+    render();
+  }
+  function examNext() {
+    const ex = App.ui.exam; if (!ex || ex.finished) return;
+    const q = ex.questions[ex.idx];
+    const card = App.cardMap[q.cardId];
+    if (!card) { ex.idx++; render(); return; }
+    let correct = false, your = "";
+    if (q.type === "spell") {
+      your = ex.input || "";
+      if (!String(your).trim()) { toast("철자를 입력해 주세요"); return; }
+      correct = checkSpelling(card, your).correct;
+    } else {
+      if (ex.picked == null) { toast("답을 선택해 주세요"); return; }
+      const opt = q.options[ex.picked];
+      your = opt.text;
+      correct = !!opt.correct;
+    }
+    ex.answers[ex.idx] = { your: your, correct: correct };
+    if (ex.idx + 1 >= ex.questions.length) { finishExam(); return; }
+    ex.idx++; ex.picked = null; ex.input = "";
+    render();
+    window.scrollTo(0, 0);
+  }
+  function finishExam() {
+    const ex = App.ui.exam; if (!ex) return;
+    ex.finished = true;
+    stopExamTimer();
+    const now = Date.now();
+    let correctCount = 0;
+    const wrong = [];
+    ex.questions.forEach(function (q, i) {
+      const a = ex.answers[i] || { your: "", correct: false };
+      const card = App.cardMap[q.cardId];
+      if (a.correct) correctCount++;
+      else wrong.push({ q: q, a: a });
+      if (card) gradeCard(card, a.correct ? 3 : 1);
+      noteAnswer(!!a.correct);
+    });
+    ex.result = {
+      total: ex.questions.length, correct: correctCount,
+      score: ex.questions.length ? Math.round(correctCount / ex.questions.length * 100) : 0,
+      timeMs: now - ex.startedAt, wrong: wrong
+    };
+    App.ui.view = "examResult"; App.ui.tab = "exam";
+    render();
+    window.scrollTo(0, 0);
+  }
+  function retryExamWrong() {
+    const ex = App.ui.exam; if (!ex || !ex.result) return;
+    const cards = ex.result.wrong.map(function (w) { return App.cardMap[w.q.cardId]; }).filter(Boolean);
+    if (!cards.length) { toast("틀린 단어가 없어요!"); return; }
+    startExamFromCards(shuffle(cards), "틀린 단어 재시험");
+  }
+
+  /* =====================================================================
+   * 9. 깜빡이 (Blinker + TTS)
+   * ===================================================================== */
+  const BLINK_DURS = {
+    slow: { 0: 1500, 1: 1900, 2: 3600 },
+    normal: { 0: 950, 1: 1300, 2: 2600 },
+    fast: { 0: 550, 1: 850, 2: 1800 }
+  };
+  function ttsAvailable() {
+    return typeof window !== "undefined" && !!window.speechSynthesis && typeof window.SpeechSynthesisUtterance !== "undefined";
+  }
+  function speak(text, lang, rate) {
+    if (!ttsAvailable() || !text) return;
+    try {
+      const synth = window.speechSynthesis;
+      try { synth.cancel(); } catch (e) { /* */ }
+      const u = new window.SpeechSynthesisUtterance(String(text));
+      u.lang = lang || "en-US";
+      u.rate = rate || 1;
+      synth.speak(u);
+    } catch (e) { /* TTS 미지원/차단 → 시각 깜빡이만 */ }
+  }
+  function stopSpeak() { try { if (ttsAvailable()) window.speechSynthesis.cancel(); } catch (e) { /* */ } }
+  function cleanForSpeech(s) {
+    return String(s || "").replace(/\[[^\]]*\]/g, "").replace(/[①-⑳]/g, "").replace(/\(↔[^)]*\)/g, "").replace(/\(=[^)]*\)/g, "").trim();
+  }
+  function speakPhase(card, phase, on) {
+    if (!on || !card) return;
+    if (phase === 0) speak(card.word, "en-US", 0.95);
+    else if (phase === 1) speak(cleanForSpeech(card.core || card.meaning), "ko-KR", 1.02);
+    else if (phase === 2) speak(card.example || card.word, "en-US", 0.95);
+  }
+  function startBlinkerSetup() {
+    stopBlinker(); stopExamTimer();
+    const cards = selectedCards();
+    if (!cards.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
+    App.ui.session = null; App.ui.exam = null;
+    App.ui.blinker = {
+      running: false, ids: [], idx: 0, phase: 0, paused: false,
+      speed: "normal", repeats: 1, tts: true, round: 1, token: 0, timer: null
+    };
+    App.ui.view = "blinker"; App.ui.tab = "learn";
+    render(); window.scrollTo(0, 0);
+  }
+  function stopBlinker() {
+    const b = App.ui.blinker;
+    if (b) { b.running = false; b.token = (b.token || 0) + 1; if (b.timer) { clearTimeout(b.timer); b.timer = null; } }
+    stopSpeak();
+  }
+  function blinkStart() {
+    const b = App.ui.blinker; if (!b) return;
+    const cards = selectedCards();
+    if (!cards.length) { toast("선택된 단어가 없어요."); return; }
+    b.ids = shuffle(cards.map(function (c) { return c.id; }));
+    b.idx = 0; b.phase = 0; b.round = 1; b.paused = false; b.running = true; b.finished = false;
+    b.token = (b.token || 0) + 1;
+    render();
+    blinkerTick(b.token);
+  }
+  function blinkerTick(token) {
+    const b = App.ui.blinker;
+    if (!b || !b.running || b.token !== token) return;
+    if (b.paused) return;
+    const card = App.cardMap[b.ids[b.idx]];
+    if (!card) { stopBlinker(); return; }
+    speakPhase(card, b.phase, b.tts);
+    const dur = (BLINK_DURS[b.speed] || BLINK_DURS.normal)[b.phase] || 1000;
+    b.timer = setTimeout(function () {
+      const bb = App.ui.blinker;
+      if (!bb || bb.token !== token || !bb.running || bb.paused) return;
+      bb.phase++;
+      if (bb.phase > 2) {
+        bb.phase = 0; bb.idx++;
+        if (bb.idx >= bb.ids.length) {
+          bb.round++;
+          if (bb.repeats !== 0 && bb.round > bb.repeats) { stopBlinker(); bb.running = false; bb.finished = true; render(); return; }
+          bb.idx = 0;
+        }
+      }
+      render();
+      blinkerTick(token);
+    }, dur);
+  }
+  function blinkTogglePause() {
+    const b = App.ui.blinker; if (!b || !b.running) return;
+    b.paused = !b.paused;
+    if (b.paused) { if (b.timer) { clearTimeout(b.timer); b.timer = null; } stopSpeak(); }
+    else { b.token = (b.token || 0) + 1; blinkerTick(b.token); }
+    render();
+  }
+  function blinkStep(dir) {
+    const b = App.ui.blinker; if (!b || !b.running) return;
+    if (b.timer) { clearTimeout(b.timer); b.timer = null; }
+    stopSpeak();
+    b.idx = (b.idx + dir + b.ids.length) % b.ids.length;
+    b.phase = 0;
+    b.token = (b.token || 0) + 1;
+    render();
+    if (!b.paused) blinkerTick(b.token);
+  }
+
+  /* =====================================================================
+   * 10. 가져오기 (텍스트/CSV 새 단어장)
+   * ===================================================================== */
+  function splitCSVLine(line) {
+    const out = []; let cur = ""; let q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) {
+        if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+        else cur += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ",") { out.push(cur); cur = ""; }
+      else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  }
+  function parseImportText(text) {
+    const lines = String(text || "").replace(/\r/g, "").split("\n");
+    const out = [];
+    lines.forEach(function (raw, li) {
+      const line = raw.trim();
+      if (!line || line.charAt(0) === "#" || line.indexOf("//") === 0) return;
+      let cols = splitCSVLine(line);
+      if (cols.length < 2) {
+        if (line.indexOf("\t") >= 0) cols = line.split("\t");
+        else {
+          const m = line.match(/^(.+?)\s+[-–—:]\s+(.+)$/);
+          if (m) cols = [m[1], m[2]];
+        }
+      }
+      cols = cols.map(function (s) { return String(s || "").trim(); });
+      if (cols.length < 2) return;
+      const word = cols[0], meaning = cols[1], example = cols[2] || "", exampleKo = cols[3] || "";
+      if (li === 0 && /^(word|단어|영어|english)$/i.test(word) && /(뜻|의미|meaning)/i.test(meaning)) return;
+      if (!word || !meaning) return;
+      out.push({ word: word, meaning: meaning, example: example, exampleKo: exampleKo });
+    });
+    return out;
+  }
+  function parseMeaningLite(meaning) {
+    const m = String(meaning || "");
+    const pos = (m.match(/\[([가-힣]+)\]/) || [])[1] || "";
+    const syn = [];
+    const ant = [];
+    let mm;
+    const reSyn = /\(\s*=\s*([^)]+)\)/g;
+    while ((mm = reSyn.exec(m))) {
+      mm[1].split(/[,;/]/).forEach(function (t) { t = t.trim(); if (t) syn.push(t); });
+    }
+    const reAnt = /\(\s*↔\s*([^)]+)\)/g;
+    while ((mm = reAnt.exec(m))) {
+      const seg = mm[1];
+      const idx = seg.indexOf(":");
+      ant.push({ word: idx >= 0 ? seg.slice(0, idx).trim() : seg.trim(), gloss: idx >= 0 ? seg.slice(idx + 1).trim() : "" });
+    }
+    let core = m.replace(/\(\s*↔[^)]*\)/g, "").replace(/\(\s*=[^)]*\)/g, "").replace(/\[[가-힣]+\]\s*/g, "").replace(/\s+/g, " ").trim();
+    return { pos: pos, core: core, syn: syn, ant: ant };
+  }
+  function guessTarget(example, word) {
+    if (!example) return word;
+    const w = String(word || "").trim();
+    try {
+      const stem = w.replace(/[aeiouy]+$/i, "");
+      const re = new RegExp("\\b(" + escapeReg(stem || w) + "[a-z]*)\\b", "i");
+      const m = example.match(re);
+      if (m) return m[1];
+      const re2 = new RegExp("\\b" + escapeReg(w) + "\\b", "i");
+      const m2 = example.match(re2);
+      if (m2) return m2[0];
+    } catch (e) { /* */ }
+    return w;
+  }
+  function doImport() {
+    const nameEl = document.getElementById("importName");
+    const textEl = document.getElementById("importText");
+    const name = (nameEl && nameEl.value || "").trim() || ("가져온 단어장 " + (App.state.customSets.length + 1));
+    const parsed = parseImportText(textEl ? textEl.value : "");
+    if (!parsed.length) { toast("단어를 한 개 이상 인식하지 못했어요. '단어, 뜻' 형식으로 붙여넣어 주세요."); return; }
+    const cid = "custom" + Date.now().toString(36);
+    const cards = parsed.map(function (c, i) {
+      const pm = parseMeaningLite(c.meaning);
+      return {
+        id: cid + "-" + (i + 1), word: c.word, meaning: c.meaning, pos: pm.pos, posAll: pm.pos ? [pm.pos] : [],
+        core: pm.core, syn: pm.syn, ant: pm.ant, example: c.example, target: guessTarget(c.example, c.word),
+        exampleKo: c.exampleKo, setId: cid, setName: name, custom: true
+      };
+    });
+    App.state.customSets.push({ id: cid, name: name, custom: true, cardCount: cards.length, cards: cards });
+    App.state.selected.push(cid);
+    saveState();
+    rebuildIndex();
+    App.ui.modal = null;
+    render();
+    toast("✅ '" + name + "' " + cards.length + "단어를 가져왔어요!");
+  }
+
+  /* =====================================================================
+   * 11. 뷰 렌더링
+   * ===================================================================== */
+  function loadingHTML() {
+    return '<div class="loading"><div class="spinner" aria-hidden="true"></div><div>함보카 단어장을 불러오는 중…</div></div>';
+  }
+  function errorHTML() {
+    return '<div class="card"><div class="empty">⚠️ 단어장 데이터를 불러오지 못했어요.<br><span class="small">' + esc(App.loadError || "네트워크 오류") + '</span><br><br><button class="btn primary small" data-act="reload">다시 시도</button></div></div>';
+  }
+  function noSelectionHTML() {
+    return '<div class="card"><div class="empty">📚 아직 시험 범위가 없어요.<br>계획 탭에서 <b>DAY 2~3개</b>를 체크하면 학습을 시작할 수 있어요.<br><br><button class="btn primary small" data-act="tab" data-tab="home">계획에서 DAY 고르기</button></div></div>';
+  }
+
+  function viewHome() {
+    const now = Date.now();
+    const sel = selectedSets();
+    const cards = selectedCards();
+    const recs = cards.map(recOf);
+    const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const examStart = parseDateStr(App.state.examDate);
+
+    let ddayText = "시험일 입력", ddayCls = "past";
+    if (plan.daysLeft != null) {
+      if (plan.daysLeft > 3) { ddayText = "D-" + plan.daysLeft; ddayCls = ""; }
+      else if (plan.daysLeft > 0) { ddayText = "D-" + plan.daysLeft; ddayCls = "soon"; }
+      else if (plan.daysLeft === 0) { ddayText = "D-DAY"; ddayCls = "today"; }
+      else { ddayText = "D+" + (-plan.daysLeft); ddayCls = "past"; }
+    }
+    let examSub;
+    if (examStart != null) {
+      const ds = new Date(examStart);
+      const wd = ["일", "월", "화", "수", "목", "금", "토"][ds.getDay()];
+      examSub = dateStr(examStart) + " (" + wd + ") 시험 · 남은 " + plan.daysLeft + "일 · 목표 기억률 95% (R=0.95) · FSRS 시험일 역산";
+    } else {
+      examSub = "시험일을 넣으면 D-N과 목표 기억률 95% 역산 루틴을 자동 계산해요.";
+    }
+
+    // D-1 · D-Day
+    const d1Txt = plan.d1Scan == null ? "—" : String(plan.d1Scan);
+    const ddayTxt = plan.ddayScan == null ? "—" : String(plan.ddayScan);
+
+    // 타임라인
+    let timeline = "";
+    if (plan.timeline && plan.timeline.length) {
+      timeline = '<div class="timeline" aria-label="시험일까지 루틴">' + plan.timeline.map(function (t) {
+        const cls = t.d === 0 ? "today" : (t.daysLeft === 1 ? "d1" : "");
+        const lab = t.daysLeft === 1 ? "D-1" : "D-" + t.daysLeft;
+        return '<div class="tl-chip ' + cls + '"><span class="tl-d">' + lab + '</span><span class="tl-n">새' + t.newCount + '·복' + t.reviewCount + '</span></div>';
+      }).join("") +
+        '<div class="tl-chip dday"><span class="tl-d">D-DAY</span><span class="tl-n">스캔 ' + (plan.ddayScan == null ? "—" : plan.ddayScan) + '</span></div></div>' +
+        '<div class="tl-cap">하루 새 단어 ' + plan.newToday + '개 페이스로 매일 Good(알음) 가정 · 칩 숫자 = 새 단어·복습 예상량</div>';
+    } else if (plan.daysLeft != null && plan.daysLeft > 120) {
+      timeline = '<div class="tl-cap">시험까지 ' + plan.daysLeft + '일 — 타임라인은 120일 이내일 때 표시돼요.</div>';
+    }
+
+    const warningsHTML = plan.warnings.map(function (w) { return '<div class="alert ' + w.level + '"><span>' + w.icon + '</span><span>' + esc(w.text) + '</span></div>'; }).join("");
+
+    const queueIds = recs.length ? Plan.todayQueue(recs, plan, now) : [];
+    const startDisabled = queueIds.length ? "" : "disabled";
+
+    // DAY 목록
+    const dayRows = App.sets.map(function (s) {
+      const isSel = App.state.selected.indexOf(s.id) >= 0;
+      let learned = 0, sumR = 0, mastered = 0;
+      (s.cards || []).forEach(function (c) {
+        const r = recOf(c);
+        if (r.reps) learned++;
+        sumR += Plan.rNow(r, now);
+        const st = Plan.status(r, now, plan.examRef);
+        if (st === "mastered") mastered++;
+      });
+      const cnt = (s.cards || []).length;
+      const avg = cnt ? Math.round(sumR / cnt * 100) : 0;
+      const pct = cnt ? Math.round(learned / cnt * 100) : 0;
+      const label = s.custom ? esc(s.name) : ("DAY " + pad2(s.day));
+      return '<li><label class="day-row ' + (isSel ? "sel " : "") + (s.custom ? "custom" : "") + '">' +
+        '<input type="checkbox" data-act="toggleDay" data-id="' + esc(s.id) + '" ' + (isSel ? "checked" : "") + ' aria-label="' + esc(s.name) + ' 선택">' +
+        '<span class="day-main"><span class="day-top"><b>' + label + '</b>' +
+        '<span class="dm">' + cnt + '단어 · 학습 ' + learned + '/' + cnt + ' · 95%+ ' + mastered + '</span>' +
+        '<span class="dr' + (avg < 50 ? " low" : "") + '">평균 ' + avg + '%</span></span>' +
+        '<span class="bar"><i style="width:' + pct + '%"></i></span></span></label></li>';
+    }).join("");
+
+    const selBadgeCls = (sel.length >= 2 && sel.length <= 3) ? "" : "amber";
+
+    return '' +
+      '<section class="card exam-card">' +
+        '<div class="card-head"><h2>📅 시험일</h2><span class="dday ' + ddayCls + '">' + ddayText + '</span></div>' +
+        '<div class="exam-row"><input type="date" id="examDate" data-act="examDate" value="' + esc(App.state.examDate || "") + '" aria-label="시험일"></div>' +
+        '<div class="chips" style="margin-top:8px">' +
+          '<button class="chip" data-act="examChip" data-days="1">내일</button>' +
+          '<button class="chip" data-act="examChip" data-days="3">3일 뒤</button>' +
+          '<button class="chip" data-act="examChip" data-days="7">7일 뒤</button>' +
+          '<button class="chip" data-act="examChip" data-days="14">14일 뒤</button>' +
+        '</div>' +
+        '<div class="exam-sub">' + esc(examSub) + '</div>' +
+      '</section>' +
+
+      '<section class="card plan-card">' +
+        '<div class="card-head"><h2>🎯 오늘의 최적 플랜</h2><span class="badge">FSRS · R=0.95</span></div>' +
+        '<div class="plan-stats">' +
+          '<div class="ps-tile acc"><b>' + plan.newToday + '</b><i>오늘 새 단어</i></div>' +
+          '<div class="ps-tile' + (plan.reviewToday ? " amber" : "") + '"><b>' + plan.reviewToday + '</b><i>오늘 복습 대기</i></div>' +
+          '<div class="ps-tile"><b>' + plan.mastered + '/' + plan.total + '</b><i>95%+ 완전암기</i></div>' +
+        '</div>' +
+        warningsHTML +
+        '<div class="d1-row">' +
+          '<div class="d1-box d1"><b>D-1 약점 압축</b><em>' + d1Txt + '</em>개 · 95% 미만만 초고속 스캔</div>' +
+          '<div class="d1-box dday"><b>D-Day 최종 스캔</b><em>' + ddayTxt + '</em>개 · 마지막 점검</div>' +
+        '</div>' +
+        timeline +
+        '<button class="btn primary block" style="margin-top:10px" data-act="startPlan" ' + startDisabled + '>▶ 오늘 플랜 시작 — 복습 ' + plan.reviewToday + ' + 새 단어 ' + plan.newToday + '</button>' +
+      '</section>' +
+
+      '<section class="card scope-card">' +
+        '<div class="card-head"><h2>📚 시험 범위 — DAY 선택</h2><span class="badge ' + selBadgeCls + '">' + sel.length + '세트 · ' + cards.length + '단어</span></div>' +
+        '<div class="scope-tools">' +
+          '<button class="chip" data-act="selectAll">전체 선택</button>' +
+          '<button class="chip" data-act="selectNone">전체 해제</button>' +
+          '<span class="small muted" style="margin-left:auto">2~3개 DAY 묶음 추천</span>' +
+        '</div>' +
+        '<ul class="day-list">' + dayRows + '</ul>' +
+        '<button class="btn ghost small block" style="margin-top:10px" data-act="openImport">＋ 새 단어장 가져오기 (텍스트/CSV)</button>' +
+      '</section>' +
+
+      '<div class="footnote">' +
+        '함보카 01 · 클래스카드 DAY 01~30 · ' + (App.data ? App.data.stats.cardCount : 0) + '단어 · ' +
+        'FSRS R(t,S)=(1+19/81·t/S)<sup>−0.5</sup> · 목표 R=0.95<br>' +
+        '<a href="index.html" style="color:var(--acc-ink);font-weight:800">← 영어 허브</a> · ' +
+        '<a href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener" style="color:var(--acc-ink);font-weight:800">🃏 study-lab 포카 바인더</a> · ' +
+        '<button class="link-btn" data-act="resetProgress">학습 기록 초기화</button>' +
+      '</div>';
+  }
+
+  function viewLearnMenu() {
+    const sel = selectedSets();
+    const cards = selectedCards();
+    if (!cards.length) return noSelectionHTML();
+    const now = Date.now();
+    const recs = cards.map(recOf);
+    const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const clozeCount = cards.filter(function (c) { return !!c.example; }).length;
+
+    return '' +
+      '<section class="card">' +
+        '<div class="card-head"><h2>🎯 학습 모드 6종</h2><span class="badge">' + sel.length + '세트 · ' + cards.length + '단어</span></div>' +
+        '<p class="small muted" style="margin:0 0 10px">선택한 DAY 묶음 기준으로 시작해요. 퀴즈 정답은 포카 조각(20개당 1개)과 FSRS에 반영돼요.</p>' +
+        '<div class="mode-grid">' +
+          '<button class="mode-card" data-act="startMode" data-mode="flash"><span class="mi">🃏</span><b>플래시카드</b><span>탭·스와이프 · 모름/어려움/알음/쉬움 → FSRS 즉시 반영</span></button>' +
+          '<button class="mode-card" data-act="startMode" data-mode="quiz"><span class="mi">🎯</span><b>4지선다</b><span>영↔한 전환 · 예문 힌트 · 오답 즉시 해설</span></button>' +
+          '<button class="mode-card" data-act="startMode" data-mode="cloze"><span class="mi">🧩</span><b>예문 빈칸</b><span>실제 예문 굴절형까지 빈칸 · 4지선다/입력</span> ' + '<span>예문 있는 단어 ' + clozeCount + '개</span></button>' +
+          '<button class="mode-card" data-act="startMode" data-mode="spell"><span class="mi">⌨️</span><b>받아쓰기</b><span>뜻·해석·빈칸 예문 보고 철자 입력 · 첫 글자 힌트</span></button>' +
+          '<button class="mode-card" data-act="startMode" data-mode="blinker"><span class="mi">💡</span><b>깜빡이</b><span>Web Speech TTS 발음 · 자동 순환 · 속도/반복 조절</span></button>' +
+          '<button class="mode-card" data-act="startMode" data-mode="exam"><span class="mi">📝</span><b>실전 모의시험</b><span>혼합 10/20/전체 · 타이머 · 틀린 단어 재시험</span></button>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="card-head"><h2>▶ 오늘 추천</h2><span class="badge">FSRS 95%</span></div>' +
+        '<div class="plan-stats">' +
+          '<div class="ps-tile acc"><b>' + plan.newToday + '</b><i>새 단어</i></div>' +
+          '<div class="ps-tile' + (plan.reviewToday ? " amber" : "") + '"><b>' + plan.reviewToday + '</b><i>복습 대기</i></div>' +
+          '<div class="ps-tile"><b>' + plan.mastered + '/' + plan.total + '</b><i>95%+ 완전암기</i></div>' +
+        '</div>' +
+        '<p class="small muted" style="margin:8px 0">복습 대기 ' + plan.reviewToday + '개 + 새 단어 ' + plan.newToday + '개를 플래시카드로 바로 시작해요.</p>' +
+        '<button class="btn primary block" data-act="startPlan">▶ 오늘의 플랜 시작</button>' +
+      '</section>' +
+      '<button class="btn ghost small block" data-act="tab" data-tab="home">계획에서 범위·시험일 바꾸기</button>';
+  }
+
+  function sessionHeader(s, title) {
+    const total = s.queue.length;
+    const cur = Math.min(s.idx + 1, total);
+    const pct = total ? Math.round(s.idx / total * 100) : 0;
+    return '<div class="sess-head">' +
+      '<button class="icon-btn" data-act="exitSession" aria-label="학습 종료">✕</button>' +
+      '<div class="sess-title">' + esc(title || s.title) + ' <span>' + cur + '/' + total + '</span></div>' +
+      '<div class="sess-score"><span class="ok">✓ ' + s.correctCount + '</span> <span class="ng">✗ ' + s.wrongCount + '</span></div>' +
+      '</div>' +
+      '<span class="bar thin session-bar"><i style="width:' + pct + '%"></i></span>';
+  }
+
+  function flashHTML(s, card) {
+    const rec = App.state.cards[card.id] || null;
+    const now = Date.now();
+    const examStart = examRefAt(now);
+    const showEx = !!App.state.pref.flashShowEx;
+    const labels = [["모름", 1, "g1"], ["어려움", 2, "g2"], ["알음", 3, "g3"], ["쉬움", 4, "g4"]];
+    const grades = '<div class="grade-row">' + labels.map(function (x) {
+      const pv = FSRS.previewInterval(rec, x[1], now, examStart);
+      const full = rec ? (rec.due - now) / DAY : null;
+      let sub;
+      if (examStart && pv * DAY >= (examStart - 1 - now)) sub = "시험 전";
+      else sub = fmtInterval(pv);
+      return '<button class="grade ' + x[2] + '" data-act="grade" data-g="' + x[1] + '"><b>' + x[0] + '</b><small>' + sub + '</small></button>';
+    }).join("") + '</div>';
+
+    const tags = meaningTagsHTML(card);
+    const peek = (showEx && !s.revealed) ? '<div class="fc-ex-peek">' + esc(maskExample(card)) + '</div>' : "";
+    const back = s.revealed
+      ? '<div class="fc-back fade-in">' +
+          '<div class="fc-meaning">' + esc(card.meaning) + '</div>' +
+          (tags ? '<div class="fc-tags">' + tags + '</div>' : "") +
+          (card.example ? '<div class="fc-ex">' + highlightExample(card) + '</div>' : "") +
+          '<div class="fc-exko">' + esc(card.exampleKo || "") + '</div>' +
+        '</div>'
+      : "";
+
+    return '<article class="flash-card fade-in" id="flashCard" data-act="flipCard">' +
+        '<div class="fc-pos">' + (card.pos ? '[' + esc(card.pos) + '] ' : "") + esc(card.setName || "") + '</div>' +
+        '<div class="fc-word">' + esc(card.word) + '</div>' +
+        (s.revealed ? "" : '<div class="fc-tap">탭하면 뜻이 보여요</div>') +
+        peek +
+        '<button type="button" class="fc-exbtn" data-act="toggleFlashEx">' + (showEx ? "예문 숨기기" : "예문 보기") + '</button>' +
+        back +
+      '</article>' +
+      grades +
+      '<div class="swipe-hint">← 모름 · 알음 → (스와이프) · 카드를 탭해 뒤집기</div>';
+  }
+
+  function optionButtonHTML(o, i, picked, answered) {
+    let cls = "opt";
+    if (answered) {
+      if (o.correct) cls += " correct";
+      else if (picked === i) cls += " wrong";
+      else cls += " dim";
+    }
+    return '<button class="' + cls + '" data-act="pickOpt" data-i="' + i + '" ' + (answered ? "disabled" : "") + '>' +
+      '<span class="oi">' + "ABCD"[i] + '</span><span>' + esc(o.text) + '</span></button>';
+  }
+
+  function quizHTML(s, card) {
+    const dir = s.prompt.dir;
+    const isEn2Ko = dir === "en2ko";
+    const promptMean = (card.pos ? "[" + card.pos + "] " : "") + (card.core || card.meaning);
+    let hint = "";
+    if (s.showHint) {
+      if (isEn2Ko) hint = '<div class="q-ex">' + esc(maskExample(card)) + '<div class="fc-exko">' + esc(card.exampleKo || "") + '</div></div>';
+      else hint = '<div class="q-ex">' + esc(maskExample(card)) + '</div>';
+    }
+    const opts = (s.options || []).map(function (o, i) { return optionButtonHTML(o, i, s.picked, s.answered); }).join("");
+    let fb = "";
+    if (s.answered) {
+      const correctText = ((s.options || []).filter(function (o) { return o.correct; })[0] || {}).text || "";
+      fb = '<div class="feedback ' + (s.correct ? "ok" : "bad") + '">' +
+        '<div class="fb-head">' + (s.correct ? "✅ 정답!" : "❌ 오답 — 정답은 " + esc(correctText)) + '</div>' +
+        detailHTML(card) +
+        '<div class="fb-actions"><button class="btn primary small" data-act="nextQ">' + (s.idx + 1 >= s.queue.length ? "결과 보기 →" : "다음 문제 →") + '</button></div>' +
+        '</div>';
+    }
+    return '<div class="q-card fade-in">' +
+      '<div class="q-kicker"><span>Q' + (s.idx + 1) + ' · ' + (isEn2Ko ? "영→한" : "한→영") + ' 4지선다</span><span>' + esc(card.setName || "") + '</span></div>' +
+      (isEn2Ko ? '<div class="q-word">' + esc(card.word) + '</div>' : '<div class="q-meaning">' + esc(promptMean) + '</div>') +
+      '<div class="q-sub">' + (isEn2Ko ? "뜻을 고르세요" : "영어 단어를 고르세요") + '</div>' +
+      '<div class="q-tools">' +
+        '<button class="toggle-chip ' + (s.showHint ? "on" : "") + '" data-act="toggleHint">' + (s.showHint ? "예문 힌트 숨기기" : "예문 힌트 보기") + '</button>' +
+        (s.answered ? "" : '<button class="toggle-chip" data-act="toggleDir">' + (isEn2Ko ? "한→영으로 전환" : "영→한으로 전환") + '</button>') +
+      '</div>' +
+      hint +
+      '<div class="opt-list">' + opts + '</div>' +
+      fb +
+      '</div>';
+  }
+
+  function clozeHTML(s, card) {
+    const isMC = s.clozeInput !== "type";
+    const opts = isMC ? '<div class="opt-list">' + (s.options || []).map(function (o, i) { return optionButtonHTML(o, i, s.picked, s.answered); }).join("") + '</div>' : "";
+    let typeRow = "";
+    if (!isMC) {
+      typeRow = '<div class="spell-row">' +
+        '<input id="clozeInput" type="text" inputmode="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="빈칸에 들어갈 단어" value="' + esc(s.answerInput) + '" ' + (s.answered ? "disabled" : "") + '>' +
+        '<button class="btn primary" data-act="spellSubmit" ' + (s.answered ? "disabled" : "") + '>확인</button>' +
+        '</div>' +
+        '<div class="spell-opts">' +
+          '<button class="toggle-chip" data-act="speakWord">🔊 발음</button>' +
+          '<button class="toggle-chip ' + (App.state.pref.caseInsensitive !== false ? "on" : "") + '" data-act="togglePref" data-pref="caseInsensitive">대소문자 무시</button>' +
+          '<button class="toggle-chip ' + (App.state.pref.typo ? "on" : "") + '" data-act="togglePref" data-pref="typo">오타 1글자 허용</button>' +
+        '</div>';
+    }
+    let hint = "";
+    if (s.showHint) {
+      hint = '<div class="q-ex" style="margin-top:8px"><b>' + esc(card.meaning) + '</b><div class="fc-exko">' + esc(card.exampleKo || "") + '</div></div>';
+    }
+    let fb = "";
+    if (s.answered) {
+      const extra = s.typedNote ? '<span class="fb-label">참고</span>' + esc(s.typedNote) : "";
+      fb = '<div class="feedback ' + (s.correct ? "ok" : "bad") + '">' +
+        '<div class="fb-head">' + (s.correct ? "✅ 정답! " + esc(card.target || card.word) : "❌ 오답 — 정답은 " + esc(card.target || card.word)) + '</div>' +
+        (extra ? '<div class="fb-row">' + extra + '</div>' : "") +
+        detailHTML(card) +
+        '<div class="fb-actions"><button class="btn primary small" data-act="nextQ">' + (s.idx + 1 >= s.queue.length ? "결과 보기 →" : "다음 문제 →") + '</button></div>' +
+        '</div>';
+    }
+    return '<div class="q-card fade-in">' +
+      '<div class="q-kicker"><span>Q' + (s.idx + 1) + ' · 예문 빈칸</span><span>' + esc(card.setName || "") + '</span></div>' +
+      '<div class="q-sub" style="margin-top:10px">' + (isMC ? "빈칸에 들어갈 알맞은 말을 고르세요" : "빈칸에 들어갈 단어를 직접 입력하세요") + '</div>' +
+      '<div class="q-ex" style="font-size:14px">' + esc(maskExample(card)) + '</div>' +
+      '<div class="q-tools">' +
+        '<button class="toggle-chip ' + (isMC ? "on" : "") + '" data-act="clozeMode" data-mode="mc">4지선다</button>' +
+        '<button class="toggle-chip ' + (!isMC ? "on" : "") + '" data-act="clozeMode" data-mode="type">직접 입력</button>' +
+        '<button class="toggle-chip ' + (s.showHint ? "on" : "") + '" data-act="toggleHint">' + (s.showHint ? "뜻·해석 숨기기" : "뜻·해석 힌트") + '</button>' +
+      '</div>' +
+      hint +
+      opts + typeRow + fb +
+      '</div>';
+  }
+
+  function spellHTML(s, card) {
+    const pref = App.state.pref;
+    const hint = s.firstHint ? '<div class="spell-hint">' + esc(card.word.charAt(0)) + (" _".repeat(Math.max(0, card.word.length - 1))) + '</div>' : "";
+    let fb = "";
+    if (s.answered) {
+      const extra = s.typedNote ? '<span class="fb-label">참고</span>' + esc(s.typedNote) : "";
+      fb = '<div class="feedback ' + (s.correct ? "ok" : "bad") + '">' +
+        '<div class="fb-head">' + (s.correct ? "✅ 정답! " + esc(card.word) : "❌ 오답 — 정답은 " + esc(card.word)) + '</div>' +
+        (extra ? '<div class="fb-row">' + extra + '</div>' : "") +
+        detailHTML(card) +
+        '<div class="fb-actions"><button class="btn primary small" data-act="nextQ">' + (s.idx + 1 >= s.queue.length ? "결과 보기 →" : "다음 문제 →") + '</button></div>' +
+        '</div>';
+    }
+    return '<div class="q-card fade-in">' +
+      '<div class="q-kicker"><span>Q' + (s.idx + 1) + ' · 받아쓰기/스펠링</span><span>' + esc(card.setName || "") + '</span></div>' +
+      '<div class="q-meaning">' + esc(card.meaning) + '</div>' +
+      '<div class="q-ex">' + esc(maskExample(card)) + '</div>' +
+      '<div class="q-exko">' + esc(card.exampleKo || "") + '</div>' +
+      '<div class="spell-row">' +
+        '<input id="spellInput" type="text" inputmode="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="철자를 입력" value="' + esc(s.answerInput) + '" ' + (s.answered ? "disabled" : "") + '>' +
+        '<button class="btn primary" data-act="spellSubmit" ' + (s.answered ? "disabled" : "") + '>확인</button>' +
+      '</div>' +
+      '<div class="spell-opts">' +
+        '<button class="toggle-chip" data-act="spellFirst">첫 글자 힌트</button>' +
+        '<button class="toggle-chip" data-act="speakWord">🔊 발음</button>' +
+        '<button class="toggle-chip ' + (pref.caseInsensitive !== false ? "on" : "") + '" data-act="togglePref" data-pref="caseInsensitive">대소문자 무시</button>' +
+        '<button class="toggle-chip ' + (pref.typo ? "on" : "") + '" data-act="togglePref" data-pref="typo">오타 1글자 허용</button>' +
+      '</div>' +
+      hint +
+      fb +
+      '</div>';
+  }
+
+  function sessionSummaryHTML(s) {
+    const total = s.record.length;
+    const acc = total ? Math.round(s.correctCount / total * 100) : 0;
+    const wrongCards = s.wrongIds.map(function (id) { return App.cardMap[id]; }).filter(Boolean);
+    const wrongList = wrongCards.slice(0, 30).map(function (c) {
+      return '<li><b>' + esc(c.word) + '</b><span>' + esc(c.core || c.meaning) + '</span></li>';
+    }).join("");
+    return '<div class="card sum-card fade-in">' +
+      '<div class="badge">' + esc(s.title) + ' 완료</div>' +
+      '<div class="sum-big">' + acc + '%</div>' +
+      '<div class="sum-label">정답 ' + s.correctCount + ' / ' + total + (s.mode === "flash" ? " · 알음·쉬움 기준" : "") + '</div>' +
+      '<div class="sum-meta"><span>틀린 단어 ' + wrongCards.length + '개</span><span>FSRS 반영 ✓</span></div>' +
+      '<div class="sum-actions">' +
+        (wrongCards.length ? '<button class="btn primary" data-act="retryWrong">틀린 단어 ' + wrongCards.length + '개 다시 풀기</button>' : "") +
+        '<button class="btn" data-act="goHome">계획으로</button>' +
+      '</div>' +
+      (wrongCards.length ? '<ul class="wrong-list">' + wrongList + '</ul>' : '<p class="small muted" style="margin-top:10px">틀린 단어가 없어요! 🎉</p>') +
+      '</div>';
+  }
+
+  function viewSession() {
+    const s = App.ui.session;
+    if (!s) { App.ui.view = "learnMenu"; return viewLearnMenu(); }
+    if (s.finished) return sessionSummaryHTML(s);
+    const card = currentCard(s);
+    if (!card) { s.finished = true; return sessionSummaryHTML(s); }
+    const head = sessionHeader(s);
+    if (s.mode === "flash") return head + flashHTML(s, card);
+    if (s.mode === "quiz") return head + quizHTML(s, card);
+    if (s.mode === "cloze") return head + clozeHTML(s, card);
+    if (s.mode === "spell") return head + spellHTML(s, card);
+    return head;
+  }
+
+  function viewExamSetup() {
+    const sel = selectedSets();
+    const cards = selectedCards();
+    if (!cards.length) return noSelectionHTML();
+    const count = App.ui.examSetupCount;
+    const n = count === "all" ? cards.length : Math.min(Number(count) || 20, cards.length);
+    return '<section class="card">' +
+      '<div class="card-head"><h2>📝 실전 모의시험</h2><span class="badge">' + sel.length + '세트 · ' + cards.length + '단어</span></div>' +
+      '<p class="small muted" style="margin:0 0 8px">선택한 묶음에서 <b>4지선다(영→한·한→영) + 예문 빈칸 + 받아쓰기</b>를 섞어 출제해요. 타이머가 흐르고, 결과 점수표에서 틀린 단어만 즉시 재시험할 수 있어요.</p>' +
+      '<div class="exam-setup-row"><b>문제 수</b><div class="chips">' +
+        '<button class="chip ' + (count === "10" ? "on" : "") + '" data-act="examCount" data-n="10">10문제</button>' +
+        '<button class="chip ' + (count === "20" ? "on" : "") + '" data-act="examCount" data-n="20">20문제</button>' +
+        '<button class="chip ' + (count === "all" ? "on" : "") + '" data-act="examCount" data-n="all">전체(' + cards.length + ')</button>' +
+      '</div></div>' +
+      '<div class="exam-setup-row"><b>출제 범위</b><span class="small muted">' + sel.map(function (s) { return s.custom ? esc(s.name) : ("DAY " + pad2(s.day)); }).join(", ") + '</span></div>' +
+      '<div class="exam-setup-row"><b>출제 구성</b><span class="small muted">객관식 + 예문 빈칸 + 스펠링 혼합</span></div>' +
+      '<div class="exam-setup-row"><b>예상 문항</b><span class="small muted">' + n + '문제 · 즉시 채점 없음(결과에서 일괄 채점)</span></div>' +
+      '<button class="btn primary block" style="margin-top:12px" data-act="examStart">▶ 모의시험 시작 (' + n + '문제)</button>' +
+      '</section>' +
+      '<p class="footnote">시험 결과는 FSRS에도 반영돼요(정답=알음, 오답=모름).</p>';
+  }
+
+  function viewExam() {
+    const ex = App.ui.exam;
+    if (!ex) { App.ui.view = "examSetup"; return viewExamSetup(); }
+    if (ex.finished) return viewExamResult();
+    const q = ex.questions[ex.idx];
+    const card = App.cardMap[q.cardId];
+    if (!q || !card) { return viewExamResult(); }
+    const total = ex.questions.length, cur = ex.idx + 1;
+    const typeName = TYPE_NAMES[q.type] || "문제";
+    const head = '<div class="exam-top">' +
+      '<button class="icon-btn" data-act="examExit" aria-label="시험 종료">✕</button>' +
+      '<div class="sess-title">' + esc(ex.title || "실전 모의시험") + ' <span>' + cur + '/' + total + '</span></div>' +
+      '<span class="timer" id="examTimer">' + fmtDur(Date.now() - ex.startedAt) + '</span>' +
+      '</div>' +
+      '<span class="bar thin session-bar"><i style="width:' + Math.round(ex.idx / total * 100) + '%"></i></span>';
+
+    let body = "";
+    if (q.type === "en2ko" || q.type === "ko2en") {
+      const isEn2Ko = q.type === "en2ko";
+      const promptMean = (card.pos ? "[" + card.pos + "] " : "") + (card.core || card.meaning);
+      body = '<div class="q-card fade-in">' +
+        '<div class="q-kicker"><span>Q' + cur + ' · ' + typeName + '</span><span>' + esc(card.setName || "") + '</span></div>' +
+        (isEn2Ko ? '<div class="q-word">' + esc(card.word) + '</div>' : '<div class="q-meaning">' + esc(promptMean) + '</div>') +
+        '<div class="q-sub">' + (isEn2Ko ? "뜻을 고르세요" : "영어 단어를 고르세요") + '</div>' +
+        '<div class="opt-list">' + q.options.map(function (o, i) {
+          return '<button class="opt ' + (ex.picked === i ? "sel" : "") + '" data-act="examPick" data-i="' + i + '"><span class="oi">' + "ABCD"[i] + '</span><span>' + esc(o.text) + '</span></button>';
+        }).join("") + '</div>' +
+        '</div>';
+    } else if (q.type === "cloze") {
+      body = '<div class="q-card fade-in">' +
+        '<div class="q-kicker"><span>Q' + cur + ' · ' + typeName + '</span><span>' + esc(card.setName || "") + '</span></div>' +
+        '<div class="q-sub" style="margin-top:10px">빈칸에 들어갈 알맞은 말을 고르세요</div>' +
+        '<div class="q-ex" style="font-size:14px">' + esc(maskExample(card)) + '</div>' +
+        '<div class="opt-list">' + q.options.map(function (o, i) {
+          return '<button class="opt ' + (ex.picked === i ? "sel" : "") + '" data-act="examPick" data-i="' + i + '"><span class="oi">' + "ABCD"[i] + '</span><span>' + esc(o.text) + '</span></button>';
+        }).join("") + '</div>' +
+        '</div>';
+    } else {
+      body = '<div class="q-card fade-in">' +
+        '<div class="q-kicker"><span>Q' + cur + ' · ' + typeName + '</span><span>' + esc(card.setName || "") + '</span></div>' +
+        '<div class="q-meaning">' + esc(card.meaning) + '</div>' +
+        '<div class="q-ex">' + esc(maskExample(card)) + '</div>' +
+        '<div class="q-exko">' + esc(card.exampleKo || "") + '</div>' +
+        '<div class="spell-row">' +
+          '<input id="examSpellInput" type="text" inputmode="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="철자를 입력" value="' + esc(ex.input || "") + '">' +
+          '<button class="btn ghost" data-act="examSpeak" aria-label="발음 듣기">🔊</button>' +
+        '</div>' +
+        '</div>';
+    }
+    const canNext = (q.type === "spell") || (ex.picked != null);
+    const nextBtn = '<button class="btn primary block" style="margin-top:10px" data-act="examNext" ' + (canNext ? "" : "disabled") + '>' + (cur >= total ? "채점하고 결과 보기 →" : "다음 문제 →") + '</button>';
+    return head + body + nextBtn + '<p class="footnote">실전처럼 풀어요 · 답과 해설은 결과 화면에서 한 번에 확인해요.</p>';
+  }
+
+  function viewExamResult() {
+    const ex = App.ui.exam;
+    if (!ex || !ex.result) return viewExamSetup();
+    const r = ex.result;
+    const rows = ex.questions.map(function (q, i) {
+      const card = App.cardMap[q.cardId];
+      const a = ex.answers[i] || { your: "(미응답)", correct: false };
+      const word = card ? card.word : q.cardId;
+      let detail;
+      if (a.correct) {
+        detail = '<div class="res-line">' + esc(q.correctAnswer || a.your || "") + '</div>';
+      } else {
+        detail = '<div class="res-line res-mine">내 답 <s>' + esc(a.your || "(빈칸)") + '</s></div>' +
+          '<div class="res-line">정답 <strong>' + esc(q.correctAnswer || "") + '</strong></div>';
+      }
+      return '<li class="res-item ' + (a.correct ? "ok" : "ng") + '">' +
+        '<span class="res-mark" aria-label="' + (a.correct ? "정답" : "오답") + '">' + (a.correct ? "✓" : "✗") + '</span>' +
+        '<div class="res-main"><div class="res-top"><b>' + esc(word) + '</b><em>' + typeNameShort(q.type) + '</em></div>' + detail + '</div>' +
+        '</li>';
+    }).join("");
+    const wrongCards = r.wrong.map(function (w) { return App.cardMap[w.q.cardId]; }).filter(Boolean);
+    const wrongList = wrongCards.slice(0, 30).map(function (c) {
+      return '<li><b>' + esc(c.word) + '</b><span>' + esc(c.core || c.meaning) + '</span></li>';
+    }).join("");
+    return '<div class="card sum-card fade-in">' +
+      '<div class="badge ' + (r.score >= 95 ? "" : "amber") + '">' + esc(ex.title || "실전 모의시험") + ' 결과</div>' +
+      '<div class="sum-big">' + r.score + '%</div>' +
+      '<div class="sum-label">정답 ' + r.correct + ' / ' + r.total + ' · ' + (r.score >= 95 ? "🎉 목표 95% 달성!" : "목표 95%까지 " + (95 - r.score) + "%p") + '</div>' +
+      '<div class="sum-meta"><span>⏱ ' + fmtDur(r.timeMs) + '</span><span>틀린 단어 ' + r.wrong.length + '개</span><span>FSRS 반영 ✓</span></div>' +
+      '<div class="sum-actions">' +
+        (r.wrong.length ? '<button class="btn primary" data-act="examRetryWrong">틀린 단어만 즉시 재시험</button>' : "") +
+        '<button class="btn" data-act="examAgain">새 시험 보기</button>' +
+      '</div>' +
+      (wrongCards.length ? '<ul class="wrong-list">' + wrongList + '</ul>' : "") +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="card-head"><h2>📋 점수표</h2><span class="badge muted">' + ex.questions.length + '문항</span></div>' +
+        '<ul class="res-list">' + rows + '</ul>' +
+      '</div>' +
+      '<button class="btn ghost block" data-act="goHome">계획으로 돌아가기</button>';
+  }
+  function typeNameShort(t) { return ({ en2ko: "영→한", ko2en: "한→영", cloze: "빈칸", spell: "스펠" })[t] || t; }
+
+  function viewBlinker() {
+    const b = App.ui.blinker;
+    if (!b) { startBlinkerSetup(); return viewLearnMenu(); }
+    const cards = selectedCards();
+    if (!b.running && !b.finished) {
+      const ok = ttsAvailable();
+      return '<section class="card blink-setup">' +
+        '<div class="card-head"><h2>💡 깜빡이 + TTS 발음</h2><span class="badge">' + cards.length + '단어</span></div>' +
+        '<p class="small muted" style="margin:0 0 6px">단어 → 뜻 → 예문 순서로 화면이 자동으로 깜빡이고, Web Speech API로 영어(단어·예문)와 한국어(뜻)를 읽어 줘요.</p>' +
+        '<div class="row"><span class="row" style="flex:0 0 auto">' +
+          '<button class="icon-btn" data-act="blinkExit" aria-label="깜빡이 닫기">✕</button>' +
+        '</span><span class="small muted">선택한 DAY ' + selectedSets().length + '세트 · ' + cards.length + '단어를 섞어서 반복해요.</span></div>' +
+        '<div class="row" style="margin-top:10px">' +
+          '<div style="flex:1"><span class="small muted" style="font-weight:800">표시 속도</span><div class="chips" style="margin-top:4px">' +
+            '<button class="chip ' + (b.speed === "slow" ? "on" : "") + '" data-act="blinkOpt" data-key="speed" data-val="slow">느리게</button>' +
+            '<button class="chip ' + (b.speed === "normal" ? "on" : "") + '" data-act="blinkOpt" data-key="speed" data-val="normal">보통</button>' +
+            '<button class="chip ' + (b.speed === "fast" ? "on" : "") + '" data-act="blinkOpt" data-key="speed" data-val="fast">빠르게</button>' +
+          '</div></div>' +
+        '</div>' +
+        '<div class="row" style="margin-top:10px">' +
+          '<div style="flex:1"><span class="small muted" style="font-weight:800">반복 횟수</span><div class="chips" style="margin-top:4px">' +
+            '<button class="chip ' + (b.repeats === 1 ? "on" : "") + '" data-act="blinkOpt" data-key="repeats" data-val="1">1회</button>' +
+            '<button class="chip ' + (b.repeats === 2 ? "on" : "") + '" data-act="blinkOpt" data-key="repeats" data-val="2">2회</button>' +
+            '<button class="chip ' + (b.repeats === 3 ? "on" : "") + '" data-act="blinkOpt" data-key="repeats" data-val="3">3회</button>' +
+            '<button class="chip ' + (b.repeats === 0 ? "on" : "") + '" data-act="blinkOpt" data-key="repeats" data-val="0">무한</button>' +
+          '</div></div>' +
+        '</div>' +
+        '<div class="row" style="margin-top:10px">' +
+          '<div style="flex:1"><span class="small muted" style="font-weight:800">TTS 발음</span><div class="chips" style="margin-top:4px">' +
+            '<button class="chip ' + (b.tts ? "on" : "") + '" data-act="blinkOpt" data-key="tts" data-val="1">🔊 켜기</button>' +
+            '<button class="chip ' + (!b.tts ? "on" : "") + '" data-act="blinkOpt" data-key="tts" data-val="0">🔇 끄기</button>' +
+          '</div></div>' +
+        '</div>' +
+        (ok ? "" : '<div class="tts-note">이 브라우저/기기에서는 TTS(speechSynthesis)를 지원하지 않아요. 시각 깜빡이는 그대로 동작해요.</div>') +
+        '<button class="btn primary block" style="margin-top:12px" data-act="blinkStart" ' + (cards.length ? "" : "disabled") + '>▶ 깜빡이 시작</button>' +
+        '</section>';
+    }
+    if (b.finished) {
+      return '<div class="card sum-card fade-in"><div class="badge">깜빡이 완료</div><div class="sum-big">' + (b.ids ? b.ids.length : 0) + '</div>' +
+        '<div class="sum-label">단어 · ' + Math.max(1, b.round - 1) + '회 반복 완료</div>' +
+        '<div class="sum-actions"><button class="btn primary" data-act="blinkStart">한 번 더</button><button class="btn" data-act="blinkExit">학습 메뉴로</button></div></div>';
+    }
+    const card = App.cardMap[b.ids[b.idx]];
+    if (!card) { stopBlinker(); return viewLearnMenu(); }
+    const phaseLabel = ["단어", "단어 + 뜻", "단어 + 뜻 + 예문"][b.phase] || "";
+    return '<div class="sess-head">' +
+        '<button class="icon-btn" data-act="blinkExit" aria-label="깜빡이 종료">✕</button>' +
+        '<div class="sess-title">💡 깜빡이 <span>' + (b.idx + 1) + '/' + b.ids.length + ' · ' + b.round + (b.repeats === 0 ? "회차(∞)" : "/" + b.repeats + "회차") + '</span></div>' +
+        '<div class="sess-score">' + (b.tts ? (ttsAvailable() ? "🔊" : "🔇") : "🔇") + '</div>' +
+      '</div>' +
+      '<div class="blink-stage" data-act="blinkPause">' +
+        '<div class="blink-counter">' + esc(card.setName || "") + ' · ' + phaseLabel + (b.paused ? " · ⏸ 일시정지" : "") + '</div>' +
+        '<div class="blink-word' + (b.paused ? " hide" : "") + '">' + esc(card.word) + '</div>' +
+        (b.phase >= 1 ? '<div class="blink-meaning fade-in">' + esc(card.meaning) + '</div>' : "") +
+        (b.phase >= 2 ? '<div class="blink-ex fade-in">' + highlightExample(card) + '<div class="blink-exko">' + esc(card.exampleKo || "") + '</div></div>' : "") +
+      '</div>' +
+      '<div class="blink-ctrl">' +
+        '<button class="icon-btn" data-act="blinkPrev" aria-label="이전 단어">⏮</button>' +
+        '<button class="icon-btn" data-act="blinkPause" aria-label="일시정지/재생">' + (b.paused ? "▶" : "⏸") + '</button>' +
+        '<button class="icon-btn" data-act="blinkNext" aria-label="다음 단어">⏭</button>' +
+      '</div>' +
+      '<p class="footnote">화면을 탭해도 일시정지/재생 · ' + (ttsAvailable() ? "TTS로 단어(en-US) → 뜻(ko-KR) → 예문(en-US)" : "이 기기는 TTS 미지원 — 시각 깜빡이만 동작") + '</p>';
+  }
+
+  function renderNav() {
+    const el = document.getElementById("nav");
+    if (!el) return;
+    const tab = App.ui.tab;
+    el.className = "nav";
+    el.innerHTML = '<div class="nav-in">' +
+      '<button class="' + (tab === "home" ? "on" : "") + '" data-act="tab" data-tab="home" aria-label="계획"><span class="ni">🗓️</span>계획</button>' +
+      '<button class="' + (tab === "learn" ? "on" : "") + '" data-act="tab" data-tab="learn" aria-label="학습"><span class="ni">🎯</span>학습</button>' +
+      '<button class="' + (tab === "exam" ? "on" : "") + '" data-act="tab" data-tab="exam" aria-label="모의시험"><span class="ni">📝</span>모의시험</button>' +
+      '</div>';
+  }
+
+  function importModalHTML() {
+    return '<div class="modal-ov" data-act="closeModalBg">' +
+      '<div class="modal" role="dialog" aria-modal="true" aria-label="새 단어장 가져오기">' +
+      '<h3>＋ 새 단어장 가져오기</h3>' +
+      '<p>한 줄에 <b>단어, 뜻, 예문, 해석</b> 순서로 붙여넣으세요. 쉼표(CSV)·탭·<code>단어 - 뜻</code> 모두 지원하고, 예문·해석은 비워도 돼요.</p>' +
+      '<label class="field-label" for="importName">세트 이름</label>' +
+      '<input type="text" id="importName" value="" placeholder="예: 함보카 02 DAY 01">' +
+      '<label class="field-label" for="importText">단어 목록 (최소: 단어, 뜻)</label>' +
+      '<textarea id="importText" placeholder="ensure,[동] ~을 보장하다,The insurance company ensures that you will get help when you are in trouble.,보험회사는 당신이 어려움에 처했을 때 도움을 받을 수 있도록 보장한다.&#10;aboard,[부] 배에 승선하여"></textarea>' +
+      '<div class="m-actions">' +
+      '<button class="btn ghost small" data-act="closeModal">취소</button>' +
+      '<button class="btn primary small" data-act="doImport">가져오기</button>' +
+      '</div></div></div>';
+  }
+
+  function renderModals() {
+    const el = document.getElementById("modalRoot");
+    if (!el) return;
+    if (App.ui.award) el.innerHTML = awardModalHTML(App.ui.award);
+    else if (App.ui.modal === "import") el.innerHTML = importModalHTML();
+    else el.innerHTML = "";
+  }
+
+  function render() {
+    if (!App.state) return;
+    renderPocaStrip();
+    renderNav();
+    const v = document.getElementById("view");
+    if (!v) return;
+    if (!App.data && !App.loadError) { v.innerHTML = loadingHTML(); return; }
+    if (App.loadError) { v.innerHTML = errorHTML(); renderModals(); return; }
+    let html = "";
+    switch (App.ui.view) {
+      case "home": html = viewHome(); break;
+      case "learnMenu": html = viewLearnMenu(); break;
+      case "session": html = viewSession(); break;
+      case "examSetup": html = viewExamSetup(); break;
+      case "exam": html = viewExam(); break;
+      case "examResult": html = viewExamResult(); break;
+      case "blinker": html = viewBlinker(); break;
+      default: html = viewHome();
+    }
+    v.innerHTML = html;
+    renderModals();
+    afterRender();
+  }
+
+  function afterRender() {
+    const view = App.ui.view;
+    const changed = App.ui._lastView !== view;
+    App.ui._lastView = view;
+    if (changed) { try { window.scrollTo(0, 0); } catch (e) { /* */ } }
+    const s = App.ui.session;
+    if (view === "session" && s && !s.answered && (s.mode === "spell" || (s.mode === "cloze" && s.clozeInput === "type"))) {
+      const inp = document.getElementById(s.mode === "spell" ? "spellInput" : "clozeInput");
+      if (inp && document.activeElement !== inp) {
+        try { inp.focus({ preventScroll: true }); const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { /* */ }
+      }
+    }
+    if (view === "exam" && App.ui.exam && !App.ui.exam.finished) {
+      const q = App.ui.exam.questions[App.ui.exam.idx];
+      if (q && q.type === "spell") {
+        const inp = document.getElementById("examSpellInput");
+        if (inp && document.activeElement !== inp) { try { inp.focus({ preventScroll: true }); const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { /* */ } }
+      }
+    }
+  }
+
+  /* =====================================================================
+   * 12. 액션 · 이벤트
+   * ===================================================================== */
+  function goTab(tab) {
+    stopBlinker(); stopExamTimer();
+    App.ui.award = null; App.ui.awardQueue = [];
+    App.ui.tab = tab;
+    if (tab === "home") { App.ui.view = "home"; App.ui.session = null; App.ui.exam = null; }
+    else if (tab === "learn") { App.ui.view = "learnMenu"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
+    else { App.ui.view = "examSetup"; App.ui.exam = null; App.ui.session = null; App.ui.blinker = null; }
+    render();
+  }
+  function exitSession() {
+    App.ui.session = null; App.ui.view = "learnMenu"; App.ui.tab = "learn";
+    render();
+  }
+  function exitExam() {
+    stopExamTimer();
+    App.ui.exam = null; App.ui.view = "examSetup"; App.ui.tab = "exam";
+    render();
+  }
+  function setExamFromDays(days) {
+    const now = Date.now();
+    const ms = startOfDay(now) + days * DAY;
+    App.state.examDate = dateStr(ms);
+    saveState();
+    render();
+  }
+  function toggleDay(id, checked) {
+    const i = App.state.selected.indexOf(id);
+    if (checked && i < 0) App.state.selected.push(id);
+    if (!checked && i >= 0) App.state.selected.splice(i, 1);
+    if (checked && App.state.selected.length > 3) toast("2~3개 DAY 묶음이 95% 달성에 가장 효율적이에요!");
+    saveState();
+    render();
+  }
+  function togglePref(key) {
+    App.state.pref[key] = !App.state.pref[key];
+    saveState();
+    render();
+  }
+  function resetProgress() {
+    let ok = false;
+    try { ok = window.confirm("이 브라우저의 함보카 학습 기록(진도·FSRS·시험일·가져온 단어장·포카 진행)을 모두 지울까요? 포카 바인더(study_lab_poca_v1)는 그대로 남아요."); } catch (e) { ok = false; }
+    if (!ok) return;
+    App.state = defaultState();
+    saveState();
+    App.ui.session = null; App.ui.exam = null; App.ui.blinker = null;
+    App.ui.view = "home"; App.ui.tab = "home";
+    rebuildIndex();
+    render();
+    toast("학습 기록을 초기화했어요.");
+  }
+
+  function handleAct(act, el, e) {
+    const ds = el.dataset || {};
+    switch (act) {
+      case "tab": goTab(ds.tab); return;
+      case "reload": App.loadError = null; initData(); return;
+      case "examDate": return; // change 이벤트에서 처리
+      case "examChip": setExamFromDays(Number(ds.days) || 7); return;
+      case "selectAll": App.state.selected = App.sets.map(function (s) { return s.id; }); saveState(); render(); toast("전체 " + App.sets.length + "세트(" + App.allCards.length + "단어)를 선택했어요."); return;
+      case "selectNone": App.state.selected = []; saveState(); render(); return;
+      case "startPlan": startPlan(); return;
+      case "startMode": startMode(ds.mode); return;
+      case "exitSession": exitSession(); return;
+      case "flipCard": {
+        const s = App.ui.session;
+        if (s && s.mode === "flash") { s.revealed = !s.revealed; render(); }
+        return;
+      }
+      case "toggleFlashEx": App.state.pref.flashShowEx = !App.state.pref.flashShowEx; saveState(); render(); return;
+      case "grade": flashGrade(Number(ds.g) || 3); return;
+      case "toggleHint": { const s = App.ui.session; if (s) { s.showHint = !s.showHint; render(); } return; }
+      case "toggleDir": {
+        const s = App.ui.session; if (s && s.mode === "quiz" && !s.answered) {
+          App.state.pref.quizDir = (App.state.pref.quizDir === "ko2en") ? "en2ko" : "ko2en";
+          saveState(); buildQuestion(s); render();
+        }
+        return;
+      }
+      case "pickOpt": pickOption(Number(ds.i)); return;
+      case "nextQ": sessionNext(); return;
+      case "clozeMode": {
+        const s = App.ui.session; if (s && s.mode === "cloze") {
+          s.clozeInput = ds.mode === "type" ? "type" : "mc";
+          App.state.pref.clozeInput = s.clozeInput; saveState();
+          buildQuestion(s); render();
+        }
+        return;
+      }
+      case "spellSubmit": submitTyped(); return;
+      case "spellFirst": { const s = App.ui.session; if (s) { s.firstHint = true; render(); } return; }
+      case "speakWord": { const s = App.ui.session; const c = currentCard(s); if (c) speak(c.word, "en-US", 0.9); return; }
+      case "togglePref": togglePref(ds.pref); return;
+      case "retryWrong": {
+        const s = App.ui.session; if (s && s.wrongIds.length) startSession(s.mode, s.wrongIds.slice(), { title: s.title + " · 오답 재시험", source: "wrong" });
+        return;
+      }
+      case "startBlinker": return; // blinkStart 는 blinkStart 액션
+      case "blinkStart": blinkStart(); return;
+      case "blinkPause": blinkTogglePause(); return;
+      case "blinkPrev": blinkStep(-1); return;
+      case "blinkNext": blinkStep(1); return;
+      case "blinkExit": stopBlinker(); App.ui.blinker = null; App.ui.view = "learnMenu"; App.ui.tab = "learn"; render(); return;
+      case "blinkOpt": {
+        const b = App.ui.blinker; if (!b) return;
+        if (ds.key === "speed") b.speed = ds.val;
+        else if (ds.key === "repeats") b.repeats = Number(ds.val);
+        else if (ds.key === "tts") b.tts = ds.val === "1";
+        render(); return;
+      }
+      case "examCount": App.ui.examSetupCount = ds.n; render(); return;
+      case "examStart": startExamFromSetup(); return;
+      case "examPick": examPick(Number(ds.i)); return;
+      case "examNext": examNext(); return;
+      case "examSpeak": { const ex = App.ui.exam; if (ex && ex.questions[ex.idx]) { const c = App.cardMap[ex.questions[ex.idx].cardId]; if (c) speak(c.word, "en-US", 0.9); } return; }
+      case "examExit": {
+        let ok = false; try { ok = window.confirm("모의시험을 중단할까요? 지금까지 푼 답은 저장되지 않아요."); } catch (er) { ok = false; }
+        if (ok) exitExam(); return;
+      }
+      case "examRetryWrong": retryExamWrong(); return;
+      case "examAgain": App.ui.exam = null; App.ui.view = "examSetup"; App.ui.tab = "exam"; render(); return;
+      case "goHome": goTab("home"); return;
+      case "openImport": App.ui.modal = "import"; renderModals(); return;
+      case "closeModal": App.ui.modal = null; renderModals(); return;
+      case "closeModalBg": if (e && e.target && e.target.classList && e.target.classList.contains("modal-ov")) { App.ui.modal = null; renderModals(); } return;
+      case "doImport": doImport(); return;
+      case "closeAward": closeAward(); return;
+      case "awardBg": if (e && e.target && e.target.classList && e.target.classList.contains("modal-ov")) closeAward(); return;
+      case "resetProgress": resetProgress(); return;
+      default: return;
+    }
+  }
+
+  function onDocClick(e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const el = t.closest("[data-act]");
+    if (el) {
+      const act = el.getAttribute("data-act");
+      if (act === "toggleDay" || act === "examDate") return; // change 이벤트 전용
+      handleAct(act, el, e);
+      return;
+    }
+    const fc = t.closest("#flashCard");
+    if (fc && App.ui.view === "session" && App.ui.session && App.ui.session.mode === "flash") {
+      App.ui.session.revealed = !App.ui.session.revealed;
+      render();
+    }
+  }
+  function onDocChange(e) {
+    const t = e.target;
+    if (!t || !t.getAttribute) return;
+    const act = t.getAttribute("data-act");
+    if (act === "toggleDay") { toggleDay(t.getAttribute("data-id"), !!t.checked); return; }
+    if (act === "examDate") {
+      const v = t.value || "";
+      App.state.examDate = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "";
+      saveState();
+      render();
+      return;
+    }
+  }
+  function onDocInput(e) {
+    const t = e.target;
+    if (!t || !t.id) return;
+    if (t.id === "spellInput" || t.id === "clozeInput") {
+      const s = App.ui.session; if (s) s.answerInput = t.value;
+    } else if (t.id === "examSpellInput") {
+      const ex = App.ui.exam; if (ex) ex.input = t.value;
+    }
+  }
+  function onDocKey(e) {
+    if (e.key !== "Enter") return;
+    const t = e.target;
+    if (!t || !t.id) return;
+    if (t.id === "spellInput" || t.id === "clozeInput") { e.preventDefault(); submitTyped(); }
+    else if (t.id === "examSpellInput") { e.preventDefault(); examNext(); }
+  }
+
+  /* 플래시카드 스와이프: 오른쪽 = 알음(3), 왼쪽 = 모름(1) */
+  let touchStart = null;
+  function onTouchStart(e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const fc = t.closest("#flashCard");
+    if (!fc) { touchStart = null; return; }
+    const tp = e.changedTouches && e.changedTouches[0];
+    if (!tp) return;
+    touchStart = { x: tp.clientX, y: tp.clientY };
+  }
+  function onTouchMove(e) {
+    if (!touchStart || !e.changedTouches || !e.changedTouches[0]) return;
+    const tp = e.changedTouches[0];
+    const dx = tp.clientX - touchStart.x, dy = tp.clientY - touchStart.y;
+    const fc = document.getElementById("flashCard");
+    if (!fc) return;
+    if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      fc.classList.toggle("will-good", dx > 0);
+      fc.classList.toggle("will-again", dx < 0);
+    } else {
+      fc.classList.remove("will-good", "will-again");
+    }
+  }
+  function onTouchEnd(e) {
+    if (!touchStart) return;
+    const tp = e.changedTouches && e.changedTouches[0];
+    const start = touchStart; touchStart = null;
+    const fc = document.getElementById("flashCard");
+    if (fc) fc.classList.remove("will-good", "will-again");
+    if (!tp) return;
+    const dx = tp.clientX - start.x, dy = tp.clientY - start.y;
+    if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      const s = App.ui.session;
+      if (s && s.mode === "flash" && App.ui.view === "session") {
+        e.preventDefault();
+        flashGrade(dx > 0 ? 3 : 1);
+      }
+    }
+  }
+
+  function bindEvents() {
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("change", onDocChange);
+    document.addEventListener("input", onDocInput);
+    document.addEventListener("keydown", onDocKey);
+    document.addEventListener("touchstart", onTouchStart, { passive: true });
+    document.addEventListener("touchmove", onTouchMove, { passive: true });
+    document.addEventListener("touchend", onTouchEnd, { passive: false });
+  }
+
+  /* =====================================================================
+   * 13. 초기화
+   * ===================================================================== */
+  function initData() {
+    if (!App.state) App.state = loadState();
+    render();
+    fetch("data/hamboka.json", { cache: "no-cache" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (json) {
+        App.data = json;
+        App.loadError = null;
+        rebuildIndex();
+        App.state.selected = App.state.selected.filter(function (id) { return App.sets.some(function (s) { return s.id === id; }); });
+        (App.state.customSets || []).forEach(function (cs) {
+          if (!Array.isArray(cs.cards)) cs.cards = [];
+        });
+        saveState();
+        render();
+      })
+      .catch(function (err) {
+        App.loadError = String((err && err.message) || err || "네트워크 오류");
+        render();
+      });
+  }
+  function init() {
+    App.state = loadState();
+    bindEvents();
+    render();
+    initData();
+  }
+  /* ☁ GitHub 진척도 동기화 반영 (sync.js → progresssync:applied) */
+  window.addEventListener("progresssync:applied", function () {
+    App.state = loadState();
+    if (App.data) rebuildIndex();
+    render();
+  });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+
+})(typeof window !== "undefined" ? window : globalThis);
