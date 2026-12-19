@@ -792,7 +792,8 @@
       v: 1, examDate: "", selected: [], cards: {}, customSets: [],
       poca: { streak: 0 },
       pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
-      stats: { answered: 0, correct: 0 }
+      stats: { answered: 0, correct: 0 },
+      resetAt: 0, updatedAt: 0
     };
   }
   function loadState() {
@@ -808,6 +809,8 @@
     def.poca = { streak: clamp(streak, 0, Poca.PIECE_EVERY - 1) };
     if (raw.pref && typeof raw.pref === "object") Object.assign(def.pref, raw.pref);
     if (raw.stats && typeof raw.stats === "object") Object.assign(def.stats, raw.stats);
+    def.resetAt = Math.max(0, Math.floor(Number(raw.resetAt) || 0));
+    def.updatedAt = Math.max(0, Math.floor(Number(raw.updatedAt) || 0));
     return def;
   }
   function saveState() {
@@ -2207,7 +2210,11 @@
     let ok = false;
     try { ok = window.confirm("이 브라우저의 함보카 학습 기록(진도·FSRS·시험일·가져온 단어장·포카 진행)을 모두 지울까요? 포카 바인더(study_lab_poca_v1)는 그대로 남아요."); } catch (e) { ok = false; }
     if (!ok) return;
+    const now = Date.now();
     App.state = defaultState();
+    // 무덤(tombstone)을 저장한다 — removeItem 하면 sync.js 가 원격의 옛 카드를 '이 기기에 없는 카드'로 보고 되살림
+    App.state.resetAt = now;
+    App.state.updatedAt = now;
     saveState();
     App.ui.session = null; App.ui.exam = null; App.ui.blinker = null;
     App.ui.view = "home"; App.ui.tab = "home";

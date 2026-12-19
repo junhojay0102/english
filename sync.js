@@ -7,6 +7,7 @@
  *      time      : total_seconds 최댓값 · reset_seq/spent_seq 최댓값 · bucket_seconds 는 reset_seq 높은 쪽 우선
  *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
  *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
+ *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
  *  - 409 Conflict: 원격을 다시 읽고 재병합 후 1회 재시도
  *  - 토큰은 절대 파일/로그/화면에 노출하지 않는다 (모달에는 '저장됨/없음'만 표시)
@@ -105,7 +106,7 @@
     if (k === K.vocab) {
       var v = Core.normalizeVocab(val);
       return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate &&
-        !v.poca.streak && !v.stats.answered && !v.stats.correct;
+        !v.poca.streak && !v.stats.answered && !v.stats.correct && !v.resetAt;
     }
     return false;
   }
@@ -820,6 +821,7 @@
   function defaultVocab() {
     return {
       v: 1,
+      resetAt: 0,
       examDate: "",
       selected: [],
       cards: {},
@@ -832,6 +834,7 @@
   function normalizeVocab(raw) {
     var d = defaultVocab();
     if (!isObj(raw)) return d;
+    d.resetAt = Math.max(0, Math.floor(num(raw.resetAt)));
     d.examDate = typeof raw.examDate === "string" ? raw.examDate : "";
     if (Array.isArray(raw.selected)) d.selected = raw.selected.filter(function (x) { return typeof x === "string"; });
     if (isObj(raw.cards)) {
@@ -860,33 +863,51 @@
   }
   function mergeVocab(a, b) {
     var A = normalizeVocab(a), B = normalizeVocab(b);
-    var remoteWins = num(b && b.updatedAt) > num(a && a.updatedAt);
+    var aUpdated = num(a && a.updatedAt), bUpdated = num(b && b.updatedAt);
+    var ra = num(A.resetAt), rb = num(B.resetAt);
+    /* 학습 기록 초기화 시각(resetAt) — 이 시각 이하의 카드는 리셋 이전 카드이므로 절대 되살리지 않는다 */
+    var floor = Math.max(ra, rb);
+    /* 한쪽만 더 최근에 초기화했고 다른 쪽이 그 초기화 이후 수정되지 않았다면, 다른 쪽의 리셋 이전 상태는 버린다 */
+    var aStale = ra < rb && !(aUpdated > rb);
+    var bStale = rb < ra && !(bUpdated > ra);
+    var preferB = aStale ? true : bStale ? false : (bUpdated > aUpdated);
     var out = defaultVocab();
+    out.resetAt = floor;
     var ids = {};
     Object.keys(A.cards).concat(Object.keys(B.cards)).forEach(function (id) { ids[id] = true; });
     Object.keys(ids).forEach(function (id) {
       var c = mergeCardEntries(A.cards[id], B.cards[id]);
-      if (c) out.cards[id] = c;
+      if (!c) return;
+      if (floor > 0 && !(num(c.last) > floor)) return; /* last <= resetAt (또는 last 없음) → 리셋 이전 카드 */
+      out.cards[id] = c;
     });
     var cmap = {};
-    A.customSets.forEach(function (s) { if (s && s.id) cmap[s.id] = clone(s); });
-    B.customSets.forEach(function (s) {
+    if (!aStale) A.customSets.forEach(function (s) { if (s && s.id) cmap[s.id] = clone(s); });
+    if (!bStale) B.customSets.forEach(function (s) {
       if (!s || !s.id) return;
-      if (!cmap[s.id] || remoteWins) cmap[s.id] = clone(s);
+      if (!cmap[s.id] || preferB) cmap[s.id] = clone(s);
     });
     out.customSets = Object.keys(cmap).map(function (k) { return cmap[k]; });
 
-    if (B.selected.length && !A.selected.length) out.selected = B.selected.slice();
-    else if (A.selected.length && !B.selected.length) out.selected = A.selected.slice();
-    else out.selected = (remoteWins ? B.selected : A.selected).slice();
+    if (aStale || bStale) {
+      var W = preferB ? B : A;
+      out.selected = W.selected.slice();
+      out.examDate = W.examDate;
+      out.poca = { streak: W.poca.streak };
+      out.stats = { answered: W.stats.answered, correct: W.stats.correct };
+    } else {
+      if (B.selected.length && !A.selected.length) out.selected = B.selected.slice();
+      else if (A.selected.length && !B.selected.length) out.selected = A.selected.slice();
+      else out.selected = (preferB ? B.selected : A.selected).slice();
 
-    out.examDate = !A.examDate ? B.examDate : !B.examDate ? A.examDate : (remoteWins ? B.examDate : A.examDate);
-    out.pref = Object.assign({}, A.pref, B.pref, remoteWins ? B.pref : A.pref);
-    out.poca = { streak: remoteWins ? B.poca.streak : A.poca.streak };
-    out.stats = {
-      answered: Math.max(A.stats.answered, B.stats.answered),
-      correct: Math.max(A.stats.correct, B.stats.correct)
-    };
+      out.examDate = !A.examDate ? B.examDate : !B.examDate ? A.examDate : (preferB ? B.examDate : A.examDate);
+      out.poca = { streak: preferB ? B.poca.streak : A.poca.streak };
+      out.stats = {
+        answered: Math.max(A.stats.answered, B.stats.answered),
+        correct: Math.max(A.stats.correct, B.stats.correct)
+      };
+    }
+    out.pref = Object.assign({}, A.pref, B.pref, preferB ? B.pref : A.pref);
     return out;
   }
 
