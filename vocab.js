@@ -34,20 +34,26 @@
     }
     return a;
   }
-  function startOfDay(ms) { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  /* 날짜 계산은 기기 타임존과 무관하게 항상 한국 날짜 경계(KST 00:00 · UTC+9, DST 없음)로 한다.
+   * 예전에는 new Date(y, m-1, d)·setHours 로 '기기 로컬 자정'을 썼는데, UTC·해외 타임존 기기에서는
+   * 시험일 경계가 몇 시간~하루 밀려서(D/N·D-DAY·시험 전 클램핑 임계값이 달라짐) 같은 상태인데도
+   * 기기마다 '시험 전'과 간격 표시가 달라졌다. */
+  const KST_OFFSET = 9 * 3600000;
+  function kstDate(ms) { return new Date(ms + KST_OFFSET); } // getUTC* 가 곧 KST 벽시계
+  function startOfDay(ms) { return Math.floor((ms + KST_OFFSET) / DAY) * DAY - KST_OFFSET; } // KST 00:00 의 UTC ms
   function parseDateStr(s) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return null;
     const p = s.split("-").map(Number);
-    const dt = new Date(p[0], p[1] - 1, p[2]);
-    dt.setHours(0, 0, 0, 0);
-    if (dt.getFullYear() !== p[0] || dt.getMonth() !== p[1] - 1 || dt.getDate() !== p[2]) return null;
-    return dt.getTime();
+    const ms = Date.UTC(p[0], p[1] - 1, p[2]) - KST_OFFSET; // 그 날짜의 KST 00:00
+    const d = kstDate(ms);
+    if (d.getUTCFullYear() !== p[0] || d.getUTCMonth() !== p[1] - 1 || d.getUTCDate() !== p[2]) return null;
+    return ms;
   }
-  function dateStr(ms) { const d = new Date(ms); return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function dateStr(ms) { const d = kstDate(ms); return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()); }
+  function weekdayStr(ms) { return ["일", "월", "화", "수", "목", "금", "토"][kstDate(ms).getUTCDay()]; }
   function fmtDate(ms) {
-    const d = new Date(ms);
-    const wd = ["일", "월", "화", "수", "목", "금", "토"][d.getDay()];
-    return (d.getMonth() + 1) + "/" + d.getDate() + "(" + wd + ")";
+    const d = kstDate(ms);
+    return (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + "(" + weekdayStr(ms) + ")";
   }
   function fmtDur(ms) {
     const s = Math.max(0, Math.floor(ms / 1000));
@@ -143,7 +149,11 @@
       if (cg === 1) {
         due = now + AGAIN_DELAY_MS;
       } else {
-        const iv = Math.max(intervalDays(S, TARGET), cg === 2 ? 0.25 : 0.5);
+        /* 최소 간격 — 짧은 간격도 등급 순서(모름 10분 < 어려움 6시간 < 알음 12시간 < 쉬움 15.6시간)를 지키게.
+         * 예전에는 알음·쉬움 하한이 둘 다 0.5일이라 S가 작은(방금 틀려 S=0.1) 카드에서 알음·쉬움이 똑같이
+         * '12시간'으로 보였다. 쉬움 하한은 알음 하한 × EASY_BONUS 로 둬 항상 쉬움 > 알음. */
+        const floor = cg === 2 ? 0.25 : (cg === 3 ? 0.5 : 0.5 * EASY_BONUS);
+        const iv = Math.max(intervalDays(S, TARGET), floor);
         due = now + iv * DAY;
         if (examStart) {
           const cap = examStart - 1; // 시험일 00:00 직전까지
@@ -158,11 +168,26 @@
       return (n.due - now) / DAY;
     }
 
+    /* 평가 버튼 미리보기 — examStart 때문에 due 가 '시험 전'(examStart-1)으로 당겨졌는지 구조적으로 판정한다.
+     * (예전 표시 코드는 (due-now)/DAY*DAY >= examStart-1-now 라는 부동소수점 동률 비교를 써서, 같은 상태라도
+     *  now 의 밀리초에 따라 '시험 전'과 '8.3시간' 사이를 오갔다.)
+     *  clamped=true → days = 시험 전까지 남은 실제 간격, naturalDays = 시험일 클램핑을 무시한 FSRS 원래 간격. */
+    function previewInfo(card, g, now, examStart) {
+      const natural = grade(card, g, now, 0);
+      const actual = examStart ? grade(card, g, now, examStart) : natural;
+      return {
+        due: actual.due,
+        days: (actual.due - now) / DAY,
+        naturalDays: (natural.due - now) / DAY,
+        clamped: actual.due < natural.due
+      };
+    }
+
     return {
       W: W, DECAY: DECAY, FACTOR: FACTOR, TARGET: TARGET, DAY: DAY,
       HARD_MULT: HARD_MULT, EASY_BONUS: EASY_BONUS, AGAIN_DELAY_MS: AGAIN_DELAY_MS, GRADES: GRADES,
       D0: D0, S0: S0, newCard: newCard, retrievability: retrievability, intervalDays: intervalDays,
-      grade: grade, previewInterval: previewInterval
+      grade: grade, previewInterval: previewInterval, previewInfo: previewInfo
     };
   })();
 
@@ -1362,15 +1387,16 @@
     const s = App.ui.session; if (!s || s.mode !== "flash") return;
     const card = currentCard(s); if (!card) return;
     const now = Date.now();
-    const next = gradeCard(card, g);
+    const examStart = examRefAt(now);
+    const pv = FSRS.previewInfo(App.state.cards[card.id] || null, g, now, examStart);
+    gradeCard(card, g);
     const correct = g >= 3;
     if (correct) s.correctCount++;
     else { s.wrongCount++; if (s.wrongIds.indexOf(card.id) < 0) s.wrongIds.push(card.id); }
     s.record.push({ cardId: card.id, correct: correct, g: g });
-    const examStart = examRefAt(now);
     let dueTxt;
-    if (examStart && next.due >= examStart - 1) dueTxt = "시험 전";
-    else dueTxt = fmtInterval((next.due - now) / DAY) + " 후";
+    if (pv.clamped) dueTxt = "시험 전 (원래 " + fmtInterval(pv.naturalDays) + ")";
+    else dueTxt = fmtInterval(pv.days) + " 후";
     s.idx++;
     if (s.idx >= s.queue.length) { s.finished = true; render(); window.scrollTo(0, 0); return; }
     s.revealed = false;
@@ -1781,9 +1807,7 @@
     }
     let examSub;
     if (examStart != null) {
-      const ds = new Date(examStart);
-      const wd = ["일", "월", "화", "수", "목", "금", "토"][ds.getDay()];
-      examSub = dateStr(examStart) + " (" + wd + ") 시험 · 남은 " + plan.daysLeft + "일 · 목표 기억률 95% (R=0.95) · FSRS 시험일 역산";
+      examSub = dateStr(examStart) + " (" + weekdayStr(examStart) + ") 시험 · 남은 " + plan.daysLeft + "일 · 목표 기억률 95% (R=0.95) · FSRS 시험일 역산";
     } else {
       examSub = "시험일을 넣으면 D-N과 목표 기억률 95% 역산 루틴을 자동 계산해요.";
     }
@@ -2088,12 +2112,15 @@
     const showEx = !!App.state.pref.flashShowEx;
     const labels = [["모름", 1, "g1"], ["어려움", 2, "g2"], ["알음", 3, "g3"], ["쉬움", 4, "g4"]];
     const grades = '<div class="grade-row">' + labels.map(function (x) {
-      const pv = FSRS.previewInterval(rec, x[1], now, examStart);
-      const full = rec ? (rec.due - now) / DAY : null;
+      const pv = FSRS.previewInfo(rec, x[1], now, examStart);
+      const nat = fmtInterval(pv.naturalDays), eff = fmtInterval(pv.days);
+      /* 시험일이 가까워 다음 복습이 시험 전으로 당겨진 경우: '시험 전'만 덮어 버리지 않고
+       * 원래 FSRS 간격을 아래 줄에 함께 보여 준다(알음 12시간 < 쉬움 16시간 순서가 그대로 보임). */
       let sub;
-      if (examStart && pv * DAY >= (examStart - 1 - now)) sub = "시험 전";
-      else sub = fmtInterval(pv);
-      return '<button class="grade ' + x[2] + '" data-act="grade" data-g="' + x[1] + '"><b>' + x[0] + '</b><small>' + sub + '</small></button>';
+      if (pv.clamped) sub = '<span class="g-clamp">시험 전</span><span class="g-nat">(' + esc(nat) + ')</span>';
+      else sub = '<span class="g-val">' + esc(eff) + '</span>';
+      const tip = x[0] + ' → ' + (pv.clamped ? '시험 전 (시험일 00:00 전으로 당김) · 원래 간격 ' + nat : eff + ' 후');
+      return '<button class="grade ' + x[2] + '" data-act="grade" data-g="' + x[1] + '" title="' + esc(tip) + '"><b>' + x[0] + '</b><small>' + sub + '</small></button>';
     }).join("") + '</div>';
 
     const tags = meaningTagsHTML(card);
