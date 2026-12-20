@@ -45,6 +45,18 @@ node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 �
 python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기화 브라우저 QA
 ```
 
+### 👆 플래시카드 모름/알음 스와이프 개선 (2026-12-20)
+
+- 증상: 플래시카드에서 왼쪽 스와이프 `← 모름`(flashGrade 1)이 잘 안 먹힘 — 짧은 플릭이 임계값(`|dx| > 70 && |dx| > |dy| * 1.4`)에 걸리고, 카드가 손가락을 따라오지 않았으며, Android WebView 가로 제스처나 `touchcancel` 에 대한 정리·마우스 드래그 지원이 없었다.
+- 수정(`vocab.js`): 플래시카드 스와이프를 `pointerdown` / `pointermove` / `pointerup` / `pointercancel`(Pointer Events) 하나로 터치·마우스·펜 공통 처리(중복 발화 없음 · PointerEvent 미지원 웹뷰만 터치 폴백).
+  - 수평 의도 `|dx| > 12 && |dx| > |dy| * 1.15` → 카드가 `translate3d(dx, 0, 0) rotate(dx * 0.04°, 최대 ±8°)` 로 손가락을 따라옴(최대 ±180px) · `|dx| >= 20` → `.will-again`/`.will-good` · `|dx| >= 48` → 카드 안 방향 배지(`← 모름` 빨강 / `알음 →` 초록, `.swipe-armed`).
+  - 손을 뗄 때 `|dx| >= 48 && |dx| > |dy| * 1.15` → 왼쪽 `flashGrade(1)` · 오른쪽 `flashGrade(3)`. 미만·`pointercancel` → `.snapping` transition(0.22s)으로 제자리 스냅백 + 클래스·배지 정리.
+  - 카드 안 `.fc-exbtn`(예문 보기)에서 시작한 포인터는 스와이프에서 제외 — 항상 버튼 클릭으로 예문 토글.
+  - 스와이프로 끈 뒤 뒤따르는 `click` 은 캡처 단계에서 차단(새 카드가 실수로 뒤집히지 않음). 탭(이동 < 12px)은 그대로 뒤집기.
+- 수정(`vocab.css`): `.flash-card`·`#view`·`.wrap` 에 `overscroll-behavior-x: contain` · `.dragging`(transition/animation off · will-change) · `.snapping` · `.fc-swipe-badge`(임계값을 넘었을 때만 opacity 1, 그동안 자리와 겹치는 `.fc-pos` 숨김) · `touch-action: pan-y` 유지(세로 스크롤 그대로).
+- 캐시 버스터 `vocab.js?v=20261220-swipefix` · `vocab.css?v=20261220-swipefix`.
+- 검증(360×800 · mocked api.github.com): 스와이프 QA 43/43 PASS — 좌 -60 모름(2/80 · ✓0 ✗1) · 우 +60 알음(3/80 · ✓1 ✗1) · 짧은 -30/-47 스냅백(채점 없음) · 경계 -48 채점 · 중드래그 카드 -60px 이동 + 빨간 `← 모름` 배지(+ 우측 초록 `알음 →`) · 뒤따르는 click 0(새 카드 안 뒤집힘) · 탭 뒤집기 · 예문 보기 토글(채점 없음)과 버튼 위 드래그 무시 · 세로/대각선 드래그 무시 · touchCancel 스냅백 · 마우스 드래그·클릭 · 다크·학습지원 앱(`html.in-app`) · 콘솔 오류 0 · 가로 넘침 0. 회귀: 학습 세션 이어하기 QA 44/44 · 시험 시간(B+안) QA 78/78 PASS. 스크린샷 `downloads/hamboka-swipefix-qa/`.
+
 ### ▶️ 학습 세션 이어하기 저장·동기화 (`activeSession`) (2026-12-20)
 
 - 증상: 4지선다/플래시카드를 풀다가 `암기`·`계획` 탭을 잠깐 보고 돌아오거나 새로고침하면 1번부터 다시 시작. `goTab()` 이 탭 전환마다 `App.ui.session = null` 로 진행 위치를 버렸고 세션은 RAM 에만 있었다.

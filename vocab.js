@@ -2346,6 +2346,7 @@
       : "";
 
     return '<article class="flash-card fade-in" id="flashCard" data-act="flipCard">' +
+        '<div class="fc-swipe-badge" id="fcSwipeBadge" aria-hidden="true"></div>' +
         '<div class="fc-pos">' + (card.pos ? '[' + esc(card.pos) + '] ' : "") + esc(card.setName || "") + '</div>' +
         '<div class="fc-word">' + esc(card.word) + '</div>' +
         (s.revealed ? "" : '<div class="fc-tap">탭하면 뜻이 보여요</div>') +
@@ -3062,55 +3063,171 @@
     else if (t.id === "examSpellInput") { e.preventDefault(); examNext(); }
   }
 
-  /* 플래시카드 스와이프: 오른쪽 = 알음(3), 왼쪽 = 모름(1) */
-  let touchStart = null;
-  function onTouchStart(e) {
+  /* 플래시카드 스와이프: 오른쪽 = 알음(3), 왼쪽 = 모름(1)
+   * · Pointer Events 하나로 터치·마우스·펜을 처리한다(터치/마우스 중복 발화 없음).
+   * · 카드가 손가락을 따라 translate3d(dx) + 미세 rotate 로 움직이고,
+   *   |dx| >= 20 이면 .will-again / .will-good, |dx| >= 48 이면 카드 안 배지(← 모름 / 알음 →)를 띄운다.
+   * · |dx| >= 48 && |dx| > |dy| * 1.15 에서 손을 떼면 등급 적용, 미만·pointercancel 이면 제자리로 스냅백.
+   * · 스와이프로 드래그한 뒤 뒤따르는 click 은 캡처 단계에서 막아 새 카드가 실수로 뒤집히지 않는다.
+   *   (카드 안 .fc-exbtn(예문 보기)에서 시작한 포인터는 스와이프 대상에서 제외 — 항상 버튼 클릭으로 동작) */
+  const SWIPE_SLOP = 12;      // 탭(뒤집기)으로 인정하는 최대 이동
+  const SWIPE_INTENT = 12;    // 수평 의도 판정 시작(|dx| > 12 && |dx| > |dy| * 1.15)
+  const SWIPE_ON = 20;        // 방향 하이라이트(.will-*) 시작
+  const SWIPE_TRIGGER = 48;   // 등급 확정 임계값
+  const SWIPE_AXIS = 1.15;    // 가로 우세 비율
+  const SWIPE_MAX_SHIFT = 180; // 카드가 따라오는 최대 px
+  let swipe = null;
+  let swipeBlockClickUntil = 0;
+
+  function swipeFc() {
+    if (!App.ui || App.ui.view !== "session") return null;
+    const s = App.ui.session;
+    if (!s || s.mode !== "flash") return null;
+    return document.getElementById("flashCard");
+  }
+  function swipeBadge(fc) { return fc && fc.querySelector ? fc.querySelector(".fc-swipe-badge") : null; }
+  /* 카드 시각 상태 초기화 — snap=true 면 transition 으로 translate3d(0,0,0) 복귀 */
+  function swipeClearVisual(fc, snap) {
+    if (!fc) return;
+    fc.classList.remove("dragging", "will-again", "will-good", "swipe-armed");
+    const badge = swipeBadge(fc);
+    if (badge) { badge.classList.remove("again", "good"); badge.textContent = ""; }
+    if (!snap) { fc.style.transform = ""; return; }
+    fc.classList.add("snapping");
+    fc.style.transform = "translate3d(0, 0, 0) rotate(0deg)";
+    let done = false;
+    const onEnd = function (ev) {
+      /* border-color transitionend(.12s)에 끊기지 않게 transform 종료만 기다린다 */
+      if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+      finish();
+    };
+    const finish = function () {
+      if (done) return; done = true;
+      try { fc.removeEventListener("transitionend", onEnd); } catch (e) { /* */ }
+      fc.classList.remove("snapping");
+      if (!fc.classList.contains("dragging")) fc.style.transform = "";
+    };
+    try { fc.addEventListener("transitionend", onEnd); } catch (e) { /* */ }
+    setTimeout(finish, 300);
+  }
+  function swipeSetOffset(fc, dx) {
+    const shift = Math.max(-SWIPE_MAX_SHIFT, Math.min(SWIPE_MAX_SHIFT, dx));
+    const rot = Math.max(-8, Math.min(8, dx * 0.04)); // 미세 기울기(최대 ±8도)
+    fc.style.transform = "translate3d(" + shift.toFixed(1) + "px, 0, 0) rotate(" + rot.toFixed(2) + "deg)";
+    fc.classList.toggle("will-again", dx < -SWIPE_ON);
+    fc.classList.toggle("will-good", dx > SWIPE_ON);
+    fc.classList.toggle("swipe-armed", Math.abs(dx) >= SWIPE_TRIGGER);
+    const badge = swipeBadge(fc);
+    if (badge) {
+      if (dx < 0) { badge.classList.add("again"); badge.classList.remove("good"); badge.textContent = "← 모름"; }
+      else if (dx > 0) { badge.classList.add("good"); badge.classList.remove("again"); badge.textContent = "알음 →"; }
+    }
+  }
+  function onSwipeDown(e) {
+    if (swipe) return; // 멀티터치 두 번째 손가락은 무시
+    if (e.pointerType === "mouse" && typeof e.button === "number" && e.button !== 0) return;
     const t = e.target;
     if (!t || !t.closest) return;
     const fc = t.closest("#flashCard");
-    if (!fc) { touchStart = null; return; }
-    const tp = e.changedTouches && e.changedTouches[0];
-    if (!tp) return;
-    touchStart = { x: tp.clientX, y: tp.clientY };
+    if (!fc || fc !== swipeFc()) return;
+    if (t.closest(".fc-exbtn")) return; // 예문 보기 버튼은 항상 클릭으로만 동작
+    swipe = {
+      id: e.pointerId, x: e.clientX, y: e.clientY, fc: fc,
+      active: false, captured: false
+    };
   }
-  function onTouchMove(e) {
-    if (!touchStart || !e.changedTouches || !e.changedTouches[0]) return;
-    const tp = e.changedTouches[0];
-    const dx = tp.clientX - touchStart.x, dy = tp.clientY - touchStart.y;
-    const fc = document.getElementById("flashCard");
-    if (!fc) return;
-    if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-      fc.classList.toggle("will-good", dx > 0);
-      fc.classList.toggle("will-again", dx < 0);
-    } else {
-      fc.classList.remove("will-good", "will-again");
+  function onSwipeMove(e) {
+    if (!swipe || e.pointerId !== swipe.id) return;
+    const fc = swipe.fc;
+    if (!fc || !document.body.contains(fc)) { swipe = null; return; }
+    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+    if (!swipe.active) {
+      if (Math.abs(dx) > SWIPE_INTENT && Math.abs(dx) > Math.abs(dy) * SWIPE_AXIS) {
+        /* 수평 의도 확정 — 이제부터 카드가 따라오고 기본 동작(선택 등)을 막는다 */
+        swipe.active = true;
+        fc.classList.add("dragging");
+        /* 터치·펜은 브라우저가 원래 대상에 암묵적 포인터 캡처를 걸어 두므로 마우스만 명시적으로 캡처한다
+         * (암묵 캡처 중 setPointerCapture 로 대상을 바꾸면 이전 대상에 lostpointercapture 가 오므로 피한다) */
+        if (!swipe.captured && e.pointerType === "mouse") {
+          swipe.captured = true;
+          try { fc.setPointerCapture(e.pointerId); } catch (er) { /* */ }
+        }
+      } else if (Math.abs(dy) > SWIPE_SLOP && Math.abs(dy) >= Math.abs(dx)) {
+        /* 세로 스크롤로 전환 — 스와이프 포기(pointercancel 이 오면 그때도 정리) */
+        swipe = null; return;
+      } else {
+        return;
+      }
     }
+    if (e.cancelable) { try { e.preventDefault(); } catch (er) { /* */ } }
+    swipeSetOffset(fc, dx);
   }
-  function onTouchEnd(e) {
-    if (!touchStart) return;
-    const tp = e.changedTouches && e.changedTouches[0];
-    const start = touchStart; touchStart = null;
-    const fc = document.getElementById("flashCard");
-    if (fc) fc.classList.remove("will-good", "will-again");
-    if (!tp) return;
-    const dx = tp.clientX - start.x, dy = tp.clientY - start.y;
-    if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+  function onSwipeUp(e) {
+    if (!swipe || e.pointerId !== swipe.id) return;
+    const st = swipe; swipe = null;
+    const fc = st.fc;
+    const dx = e.clientX - st.x, dy = e.clientY - st.y;
+    if (!st.active) {
+      /* 탭(|dx|,|dy| < 12)은 그대로 click → 뒤집기. 살짝이라도 끌었으면 뒤집히지 않게 click 만 막는다 */
+      if (Math.abs(dx) >= SWIPE_SLOP || Math.abs(dy) >= SWIPE_SLOP) swipeBlockClickUntil = Date.now() + 400;
+      return;
+    }
+    swipeBlockClickUntil = Date.now() + 400; // 스와이프 뒤 뒤따르는 click 차단(새 카드 뒤집힘 방지)
+    if (fc && document.body.contains(fc)) swipeClearVisual(fc, true);
+    if (Math.abs(dx) >= SWIPE_TRIGGER && Math.abs(dx) > Math.abs(dy) * SWIPE_AXIS) {
       const s = App.ui.session;
       if (s && s.mode === "flash" && App.ui.view === "session") {
-        e.preventDefault();
-        flashGrade(dx > 0 ? 3 : 1);
+        if (e.cancelable) { try { e.preventDefault(); } catch (er) { /* */ } }
+        flashGrade(dx < 0 ? 1 : 3);
       }
+    }
+  }
+  function onSwipeCancel(e) {
+    if (!swipe) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== swipe.id) return;
+    const st = swipe; swipe = null;
+    if (st.active) swipeBlockClickUntil = Date.now() + 400;
+    if (st.fc && document.body.contains(st.fc)) swipeClearVisual(st.fc, true);
+  }
+  function onSwipeClickCapture(e) {
+    if (Date.now() < swipeBlockClickUntil) {
+      swipeBlockClickUntil = 0;
+      e.preventDefault();
+      e.stopPropagation();
     }
   }
 
   function bindEvents() {
+    document.addEventListener("click", onSwipeClickCapture, true); // 스와이프 뒤 유령 click 차단
     document.addEventListener("click", onDocClick);
     document.addEventListener("change", onDocChange);
     document.addEventListener("input", onDocInput);
     document.addEventListener("keydown", onDocKey);
-    document.addEventListener("touchstart", onTouchStart, { passive: true });
-    document.addEventListener("touchmove", onTouchMove, { passive: true });
-    document.addEventListener("touchend", onTouchEnd, { passive: false });
+    if (window.PointerEvent) {
+      document.addEventListener("pointerdown", onSwipeDown);
+      document.addEventListener("pointermove", onSwipeMove);
+      document.addEventListener("pointerup", onSwipeUp);
+      document.addEventListener("pointercancel", onSwipeCancel);
+    } else {
+      /* Pointer Events 가 없는 아주 오래된 웹뷰만을 위한 터치 폴백(터치 전용 · 중복 없음) */
+      document.addEventListener("touchstart", function (e) {
+        const tp = e.changedTouches && e.changedTouches[0]; if (!tp) return;
+        const t = e.target; if (t && t.closest && t.closest(".fc-exbtn")) return;
+        onSwipeDown({ target: t, pointerId: tp.identifier, pointerType: "touch", clientX: tp.clientX, clientY: tp.clientY, button: 0 });
+      }, { passive: true });
+      document.addEventListener("touchmove", function (e) {
+        const tp = e.changedTouches && e.changedTouches[0]; if (!tp) return;
+        onSwipeMove({ pointerId: tp.identifier, clientX: tp.clientX, clientY: tp.clientY, cancelable: e.cancelable, preventDefault: function () { e.preventDefault(); } });
+      }, { passive: false });
+      document.addEventListener("touchend", function (e) {
+        const tp = e.changedTouches && e.changedTouches[0]; if (!tp) return;
+        onSwipeUp({ pointerId: tp.identifier, clientX: tp.clientX, clientY: tp.clientY, cancelable: e.cancelable, preventDefault: function () { e.preventDefault(); } });
+      }, { passive: false });
+      document.addEventListener("touchcancel", function (e) {
+        const tp = e.changedTouches && e.changedTouches[0]; if (!tp) return;
+        onSwipeCancel({ pointerId: tp.identifier });
+      }, { passive: true });
+    }
     window.addEventListener("resize", measureTopbar);
     window.addEventListener("scroll", onWindowScroll, { passive: true });
   }

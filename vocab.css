@@ -286,15 +286,42 @@ input[type='time'] { flex: 0 0 104px; width: 104px; padding: 9px 7px; text-align
 .session-bar { margin-bottom: 10px; }
 
 /* 플래시카드 */
+/* 가로 스와이프가 Android Chrome/WebView 의 가장자리 뒤로가기·가로 overscroll 로 새지 않도록
+   카드와 그 부모(#view · .wrap)에서 가로 overscroll 전파를 막는다(세로 페이지 스크롤은 그대로). */
+#view, .wrap { overscroll-behavior-x: contain; }
 .flash-card {
   background: var(--paper); border: 1.5px solid var(--line); border-radius: 22px;
   box-shadow: var(--shadow); padding: 16px 15px 18px; min-height: 240px;
   display: flex; flex-direction: column; align-items: center; text-align: center;
-  cursor: pointer; user-select: none; touch-action: pan-y; position: relative;
+  cursor: pointer; user-select: none; -webkit-user-select: none;
+  touch-action: pan-y; position: relative; overscroll-behavior-x: contain;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
+/* 스와이프 드래그 중: 손가락을 1:1로 따라오도록 transition·fade-in 애니메이션을 끈다 */
+.flash-card.dragging { animation: none; transition: none; will-change: transform; z-index: 1; }
+/* 임계값 미만·취소로 제자리 복귀할 때만 transform 에 부드러운 transition */
+.flash-card.snapping { transition: transform 0.22s cubic-bezier(0.2, 0.72, 0.3, 1), border-color 0.12s ease, box-shadow 0.12s ease; }
 .flash-card.will-good { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft), var(--shadow); }
 .flash-card.will-again { border-color: var(--red); box-shadow: 0 0 0 3px var(--red-soft), var(--shadow); }
-.fc-pos { font-size: 11px; font-weight: 800; color: var(--muted); }
+.flash-card.swipe-armed.will-good { box-shadow: 0 0 0 4px var(--acc-soft), var(--shadow); }
+.flash-card.swipe-armed.will-again { box-shadow: 0 0 0 4px var(--red-soft), var(--shadow); }
+/* 카드 안에 뜨는 스와이프 방향 배지 — 임계값(|dx| >= 48)을 넘겼을 때만 보인다 */
+.fc-swipe-badge {
+  position: absolute; top: 8px; left: 50%; z-index: 3;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 3px 11px; border-radius: 999px; border: 1.5px solid transparent;
+  background: var(--paper); box-shadow: 0 2px 8px rgba(30, 36, 48, 0.14);
+  font-size: 12px; font-weight: 900; letter-spacing: -0.01em; line-height: 1.35; white-space: nowrap;
+  pointer-events: none; opacity: 0;
+  transform: translate(-50%, -2px) scale(0.9);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.fc-swipe-badge.again { color: var(--red); border-color: var(--red); background: var(--paper); }
+.fc-swipe-badge.good { color: var(--acc-ink); border-color: var(--acc); background: var(--paper); }
+.flash-card.swipe-armed .fc-swipe-badge { opacity: 1; transform: translate(-50%, 0) scale(1); }
+/* 배지가 뜨는 동안에는 배지 자리와 겹치는 상단 단원 줄(.fc-pos)을 잠시 숨겨 글자가 포개지지 않게 한다 */
+.flash-card.swipe-armed .fc-pos { opacity: 0; }
+.fc-pos { font-size: 11px; font-weight: 800; color: var(--muted); transition: opacity 0.1s ease; }
 .fc-word { font-size: 40px; font-weight: 900; letter-spacing: -0.02em; line-height: 1.12; margin: 16px 0 4px; word-break: break-word; }
 .fc-tap { font-size: 11px; font-weight: 800; color: var(--muted); }
 .fc-exbtn {
