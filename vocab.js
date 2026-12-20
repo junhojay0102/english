@@ -6,7 +6,7 @@
  *    별표는 localStorage "hamboka.list.stars" 별도 키 — ☁ sync.js 로 기기 간 동기화(단어별 {v:1|0, t:ms} · 해제도 tombstone).
  *    리스트 조작으로는 FSRS·포카 조각·공부 시간·시청권(RSA 영수증)이 오르지 않는다.
  *  - 투바투 포카 조각: study-lab 과 같은 오리진의 localStorage "study_lab_poca_v1" 공유 (v2 스키마)
- *    정답 누적 20개마다 조각 1개(ENG_STREAK_n), 확률 범규40·태현25·수빈20·연준10·휴닝카이5 → 시즌 1/2 선택
+ *    정답 누적 20개마다 조각 1개(ENG_STREAK_n · 소급 보너스 ENG_RETRO_n 도 '영어' 보상으로 집계), 확률 범규40·태현25·수빈20·연준10·휴닝카이5 → 시즌 1/2 선택
  *    총 10장(시즌 1 Perfect Storm + 시즌 2 7TH YEAR), 4조각=1장, 완성 카드 중복 4개 = ✨ 스페셜 업그레이드 / 🔁 교환
  *  - 외부 도메인/CDN 없음 · 의존성 없음 · 저장은 전부 브라우저 localStorage
  */
@@ -454,7 +454,7 @@
 
   /* =====================================================================
    * 3. Poca — study-lab "study_lab_poca_v1" 공유 저장소 (study-lab poca.js v2와 정확히 같은 스키마)
-   *    정답 누적 20개마다 조각 1개, awardedQuestions 키는 ENG_STREAK_n
+   *    정답 누적 20개마다 조각 1개, awardedQuestions 키는 ENG_STREAK_n (소급 보너스 ENG_RETRO_n 도 영어 보상으로 집계)
    *    v2 = { v:2, pieces:{cardId:0..4}, dup:{cardId:n}, special:{cardId:true},
    *           awardedQuestions:{...}, completedCount, history }
    *    총 10장: 시즌 1 Perfect Storm(beomgyu…) + 시즌 2 7TH YEAR(s2_beomgyu…)
@@ -596,12 +596,15 @@
       const pS1 = Math.round((1 - seasonBias(st, memberId)) * 100);   // 시즌 1 확률(%): 50 또는 70/30
       return Math.floor(clampRand(rand) * 100) < pS1 ? "s1" : "s2";
     }
+    /* 영어 보상 키 집계 — 누적 정답 ENG_STREAK_n + 소급 보너스 ENG_RETRO_n 둘 다 '영어' 개수에 포함 */
+    const ENG_AWARD_KEY_RE = /^ENG_(STREAK|RETRO)_\d+$/;
     function engAwardedCount(st) {
       let n = 0;
-      Object.keys((st && st.awardedQuestions) || {}).forEach(function (k) { if (/^ENG_STREAK_\d+$/.test(k)) n++; });
+      Object.keys((st && st.awardedQuestions) || {}).forEach(function (k) { if (ENG_AWARD_KEY_RE.test(k)) n++; });
       return n;
     }
-    /* 조각 1개 지급(고유 키 ENG_STREAK_{n}) — study-lab 의 다른 키(SC101·KR101…)는 그대로 보존 */
+    /* 조각 1개 지급(고유 키 ENG_STREAK_{n}) — study-lab 의 다른 키(SC101·KR101…)·ENG_RETRO_n 은 그대로 보존.
+     * n = engAwardedCount+1 이라 ENG_RETRO_1~6 이 있으면 다음 키는 ENG_STREAK_7(충돌 없음) + while 로 기존 키 건너뜀 */
     function awardPiece(st, opts) {
       const o = opts || {};
       const now = (typeof o.now === "number" && isFinite(o.now)) ? o.now : Date.now();

@@ -53,8 +53,9 @@ python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기�
   - `모름`(1)·`어려움`(2) → `stats.answered`+1 만, streak 는 **그대로 유지**(누적 방식 — 초기화 없음).
   - `noteAnswer()` 는 `render()` 를 부르지 않고 `saveState()`·`renderPocaStrip()`·(조각 지급 시) `renderModals()` 만 수행 → 카드 전체 재렌더/깜빡임 없음 · `activeSession`(▶ 이어하기) 은 뒤이어 `saveActiveSessionFromUi(s)` 로 `idx+1` 스냅샷 저장(드롭 없음).
   - 세션 마지막 카드에서 조각이 지급돼도 `clearActiveSession()` → `render()` 순서에서 `renderModals()` 가 `App.ui.award` 를 그대로 그려 완료 요약 화면 위에 팝업이 정상 표시된다. `sync-data`·`data/progress.json` 은 수정하지 않음(소급 지급 없음).
-- 캐시 버스터 `vocab.html` `vocab.js?v=20261221-flashpoca`.
-- 검증(360×800 · mocked api.github.com · 터치 CDP 스와이프·이어하기 회귀 포함): 로컬 QA 49/49 PASS — streak 10 에서 `어려움`·`모름` → streak 10 유지·스트립 10/20 / `알음` → 11·11/20 / `쉬움` → 12·12/20 · streak 19 에서 `알음` → streak 0·`ENG_STREAK_1` 지급·조각 +1·`🎉 새 포카 조각! 1/4 조각` 팝업·activeSession idx 1 유지 · 40단어 마지막 카드에서 20번째 정답 → 완료 요약 + 팝업 정상·activeSession tombstone · 스와이프(좌 -60 모름 / 짧은 -30 스냅백 / 우 +60 알음) + 탭 전환·새로고침 이어하기 · 콘솔 오류 0 · 가로 넘침 0. 스크린샷 `downloads/hamboka-flashpoca-qa/`.
+  - 소급 보너스 `ENG_RETRO_1~6` 대응: `engAwardedCount()` 정규식을 `/^ENG_(STREAK|RETRO)_\d+$/` 로 바꿔 `ENG_RETRO_1~6` 도 영어 보상 6개로 집계한다. `awardPiece` 의 다음 키는 `engAwardedCount(st)+1` → `ENG_STREAK_7`(충돌 없음, `while (hasOwn)` 로 기존 키 건너뜀). english 저장소에는 `영어 보너스` 라벨이 없다(그 라벨은 `study-lab/poca.js` — 별도 작업).
+- 캐시 버스터 `vocab.html` `vocab.js?v=20261221-engretro`.
+- 검증(360×800 · mocked api.github.com · 터치 CDP 스와이프·이어하기 회귀 포함): 로컬 QA 54/54 PASS — streak 10 에서 `어려움`·`모름` → streak 10 유지·스트립 10/20 / `알음` → 11·11/20 / `쉬움` → 12·12/20 · streak 19 에서 `알음` → streak 0·`ENG_STREAK_1` 지급·조각 +1·`🎉 새 포카 조각! 1/4 조각` 팝업·activeSession idx 1 유지 · 40단어 마지막 카드에서 20번째 정답 → 완료 요약 + 팝업 정상·activeSession tombstone · `ENG_RETRO_1~6` → `engAwardedCount` 6·다음 조각 키 `ENG_STREAK_7`(총 7개) · 스와이프(좌 -60 모름 / 짧은 -30 스냅백 / 우 +60 알음) + 탭 전환·새로고침 이어하기 · 콘솔 오류 0 · 가로 넘침 0. 스크린샷 `downloads/hamboka-flashpoca-qa/`.
 
 ### 👆 플래시카드 모름/알음 스와이프 개선 (2026-12-20)
 
