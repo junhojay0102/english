@@ -14,6 +14,10 @@
  *      stars     : 📖 암기 리스트 별표(hamboka.list.stars) 단어별 {v:1|0, t:ms} 최신 우선 (해제는 tombstone)
  *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
+ *      · K.time 의 공부 시간 틱(total_seconds·bucket_seconds·last_active·updated_at)만 바뀐 경우는
+ *        배지(⏳ 저장 중)를 띄우지 않고 45초 주기 플래시(timeFlushMs)로 묶어 조용히 올린다
+ *        (reset_seq/spent_seq 가 바뀌면 중요 변경 → 즉시 1.5초 디바운스 푸시)
+ *      · hidden/pagehide 시 S.dirty || S.timeDirty 면 즉시 pushNow() 시도 (실패해도 데이터는 localStorage 에 남음)
  *  - 409 Conflict: 원격을 다시 읽고 재병합 후 1회 재시도
  *  - 토큰은 절대 파일/로그/화면에 노출하지 않는다 (모달에는 '저장됨/없음'만 표시)
  */
@@ -44,7 +48,9 @@
     meta: { science: 0, korean: 0, vocab: 0 },
     snapshots: {},
     dirty: false,
+    timeDirty: false,
     pushTimer: null,
+    timeFlushTimer: null,
     pushing: false,
     pulling: false,
     lastSyncedAt: 0,
@@ -348,6 +354,30 @@
     return { ok: true, sha: json && json.content ? json.content.sha : null };
   }
 
+  /* ── 공부 시간 틱 vs 중요 변경 구분 ──
+     K.time 에서 total_seconds·bucket_seconds·last_active·updated_at 만 다른 경우 = 타이머 틱(조용히 45초 주기).
+     reset_seq·spent_seq(시청권 사용·저금통 리셋)나 다른 키 변경 = 중요 변경(즉시 ⏳ 저장 중 + 1.5초 디바운스). */
+  function timeTickOnly(prevRaw, nextRaw) {
+    if (prevRaw == null || nextRaw == null) return false;
+    var a = null, b = null;
+    try { a = JSON.parse(prevRaw); } catch (e) { return false; }
+    try { b = JSON.parse(nextRaw); } catch (e) { return false; }
+    if (!Core.isObj(a) || !Core.isObj(b)) return false;
+    var A = Core.normalizeTime(a), B = Core.normalizeTime(b);
+    return A.reset_seq === B.reset_seq && A.spent_seq === B.spent_seq;
+  }
+  /* pull() 비교용 — K.time 은 reset_seq·spent_seq 만 남기고 타이머 틱은 무시 */
+  function dataNoTimeTicks(doc) {
+    var d = Core.dataOfDoc(doc);
+    d.time = { reset_seq: d.time.reset_seq, spent_seq: d.time.spent_seq };
+    return d;
+  }
+  function rawSnapshot() {
+    var out = {};
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars].forEach(function (k) { out[k] = readRaw(k); });
+    return out;
+  }
+
   /* ── 공개 읽기(sync-data) → 병합 ── */
   async function pull() {
     if (S.pulling || S.pushing) return;
@@ -358,17 +388,22 @@
       var remote = hit ? hit.doc : Core.emptyDoc();
       var merged = Core.mergeDocs(readLocal(), remote, new Date().toISOString());
       applyMerged(merged);
-      var needsPush = Core.stableStringify(Core.dataOfDoc(merged)) !== Core.stableStringify(Core.dataOfDoc(remote));
       if (!readToken()) { setStatus("readonly", ""); return; }
-      if (needsPush || S.dirty) { schedulePush(); }        // 원격이 비어 있으면(이관 직후 404) 로컬 데이터로 채운다
-      else setStatus("synced", "");
+      if (S.dirty) { schedulePush(); return; }
+      var needsPush = Core.stableStringify(Core.dataOfDoc(merged)) !== Core.stableStringify(Core.dataOfDoc(remote));
+      if (!needsPush) { setStatus("synced", ""); return; }
+      var needsNow = Core.stableStringify(dataNoTimeTicks(merged)) !== Core.stableStringify(dataNoTimeTicks(remote));
+      if (needsNow) { schedulePush(); return; }           // 원격이 비어 있으면(이관 직후 404) 로컬 데이터로 채운다
+      /* K.time 타이머 틱 차이뿐(reset_seq·spent_seq 동일) → 배지는 ☁ 동기화됨 유지, 45초 주기 플러시로 */
+      scheduleTimeFlush();
+      setStatus("synced", "");
     } catch (e) {
       S.lastError = friendlyError(e);
       setStatus(readToken() ? "error" : "readonly");
     } finally { S.pulling = false; }
   }
 
-  /* ── 디바운스 자동 쓰기 ── */
+  /* ── 디바운스 자동 쓰기 (중요 변경) ── */
   function schedulePush(delay) {
     if (!readToken()) { S.dirty = true; setStatus("readonly"); return; }
     S.dirty = true;
@@ -380,32 +415,84 @@
     }, delay == null ? CFG.debounceMs : delay);
   }
 
-  async function pushNow() {
-    if (S.pushing) { S.dirty = true; schedulePush(CFG.debounceMs); return; }
+  /* ── 타이머 틱 전용 플러시 (45초 주기) ──
+     배지(☁ 동기화됨 유지)와 1.5초 디바운스 타이머는 건드리지 않고, 이미 도는 타이머는 리셋하지 않는다. */
+  function scheduleTimeFlush() {
+    if (!readToken()) { S.timeDirty = true; return; }
+    S.timeDirty = true;
+    if (S.timeFlushTimer) return;
+    S.timeFlushTimer = setTimeout(function () {
+      S.timeFlushTimer = null;
+      if (!S.timeDirty) return;
+      if (S.pushing) { scheduleTimeFlush(); return; }
+      pushNow({ silent: !S.dirty });
+    }, CFG.timeFlushMs);
+  }
+
+  /* pushNow PUT 대기 중 로컬에 새로 생긴 변경 분류 — 중요 변경만 재예약, 타이머 틱은 45초 플러시 */
+  function detectLateChanges(sentRaw) {
+    var important = false, time = false;
+    [K.sci, K.kor, K.vocab, K.poca, K.reward, K.stars].forEach(function (k) {
+      var raw = readRaw(k);
+      if ((sentRaw[k] == null ? null : sentRaw[k]) !== (raw == null ? null : raw)) important = true;
+    });
+    var tRaw = readRaw(K.time);
+    if ((sentRaw[K.time] == null ? null : sentRaw[K.time]) !== (tRaw == null ? null : tRaw)) {
+      if (timeTickOnly(sentRaw[K.time], tRaw)) time = true; else important = true;
+    }
+    takeSnapshots();
+    return { important: important, time: time };
+  }
+
+  async function pushNow(opts) {
+    var silent = !!(opts && opts.silent) && !S.dirty;
+    if (S.pushing) {
+      if (silent) { scheduleTimeFlush(); }
+      else { S.dirty = true; schedulePush(CFG.debounceMs); }
+      return;
+    }
     var token = readToken();
     if (!token) { setStatus("readonly"); return; }
     S.pushing = true;
     S.dirty = false;
-    setStatus("saving");
+    if (S.pushTimer) { clearTimeout(S.pushTimer); S.pushTimer = null; }
+    if (S.timeFlushTimer) { clearTimeout(S.timeFlushTimer); S.timeFlushTimer = null; }
+    if (!silent) setStatus("saving");
     try {
       var remote = await apiGet(token);
       var merged = Core.mergeDocs(readLocal(), remote ? remote.doc : Core.emptyDoc(), new Date().toISOString());
       applyMerged(merged);
+      var sentRaw = rawSnapshot();                       // 이번 PUT 에 담긴 로컬 상태
       var put = await apiPut(token, merged, remote ? remote.sha : null);
       if (put.conflict) {
         var fresh = await apiGet(token);
         merged = Core.mergeDocs(readLocal(), fresh ? fresh.doc : Core.emptyDoc(), new Date().toISOString());
         applyMerged(merged);
+        sentRaw = rawSnapshot();
         put = await apiPut(token, merged, fresh ? fresh.sha : null);
       }
       if (!put.ok) throw httpError(put.status, put.message || friendlyError({ status: put.status }));
       S.lastSyncedAt = Date.now();
       S.lastError = "";
-      setStatus("synced", "");
+      S.dirty = false;
+      S.timeDirty = false;
+      var late = detectLateChanges(sentRaw);
+      if (late.important) {
+        schedulePush();                                  // PUT 중 새로 생긴 '중요 변경'만 재예약 (⏳ 저장 중)
+      } else {
+        if (late.time) scheduleTimeFlush();
+        setStatus("synced", "");
+      }
     } catch (e) {
       S.lastError = friendlyError(e);
-      S.dirty = true;
-      setStatus("error");
+      if (silent) {
+        S.timeDirty = true;
+        setStatus("error");
+        scheduleTimeFlush();
+      } else {
+        S.dirty = true;
+        setStatus("error");
+      }
     } finally { S.pushing = false; }
   }
 
@@ -413,26 +500,36 @@
   function pollOnce() {
     if (S.pushing) return;
     var now = Date.now();
-    var any = false;
+    var important = false;
+    var timeTick = false;
     [[K.sci, "science"], [K.kor, "korean"], [K.vocab, "vocab"]].forEach(function (pair) {
       var k = pair[0], field = pair[1];
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
         if (raw != null) S.meta[field] = Math.max(S.meta[field] || 0, now);
-        any = true;
+        important = true;
       }
     });
-    [K.poca, K.time, K.reward, K.stars].forEach(function (k) {
+    [K.poca, K.reward, K.stars].forEach(function (k) {
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
-        any = true;
+        important = true;
       }
     });
-    if (any) {
+    var tRaw = readRaw(K.time);
+    if ((S.snapshots[K.time] == null ? null : S.snapshots[K.time]) !== (tRaw == null ? null : tRaw)) {
+      var prevT = S.snapshots[K.time];
+      S.snapshots[K.time] = tRaw == null ? null : tRaw;
+      if (timeTickOnly(prevT, tRaw)) timeTick = true; else important = true;
+    }
+    if (important) {
       saveMeta();
-      schedulePush();
+      schedulePush();                                    // 중요 변경: ⏳ 저장 중 + 1.5초 디바운스
+    } else if (timeTick) {
+      saveMeta();
+      scheduleTimeFlush();                               // 공부 시간 틱만: 배지 유지, 45초 주기 플러시
     }
   }
 
@@ -598,10 +695,11 @@
     setInterval(pollOnce, CFG.pollMs);
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible") pull();
+      else if ((S.dirty || S.timeDirty) && readToken() && !S.pushing) { try { pushNow({ silent: !S.dirty }); } catch (e) { /* */ } }
     });
     window.addEventListener("storage", onStorage);
     window.addEventListener("pagehide", function () {
-      if (S.dirty && readToken() && !S.pushing) { try { pushNow(); } catch (e) { /* */ } }
+      if ((S.dirty || S.timeDirty) && readToken() && !S.pushing) { try { pushNow({ silent: !S.dirty }); } catch (e) { /* */ } }
     });
   }
 
@@ -613,7 +711,7 @@
     openModal: openModal,
     closeModal: closeModal,
     getStatus: function () {
-      return { status: S.status, lastError: S.lastError, lastSyncedAt: S.lastSyncedAt, hasToken: !!readToken() };
+      return { status: S.status, lastError: S.lastError, lastSyncedAt: S.lastSyncedAt, hasToken: !!readToken(), dirty: !!S.dirty, timeDirty: !!S.timeDirty };
     }
   };
 
@@ -645,6 +743,7 @@
       stars: "hamboka.list.stars"
     },
     debounceMs: 1500,
+    timeFlushMs: 45000,           /* K.time 타이머 틱 전용 플러시 주기 — 1초 폴링마다 배지·디바운스가 흔들리지 않게 */
     pollMs: 1000
   };
   var POCA_CARD_IDS = [
