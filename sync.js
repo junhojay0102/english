@@ -10,6 +10,7 @@
  *      time      : total_seconds 최댓값 · reset_seq/spent_seq 최댓값 · bucket_seconds 는 reset_seq 높은 쪽 우선
  *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
  *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
+ *                  examDate·examTime(시험일·시험 시간 "HH:MM" KST)은 updatedAt 최신 쪽 · 한쪽만 있으면 있는 쪽(빈 값으로 덮어쓰지 않음)
  *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
  *      stars     : 📖 암기 리스트 별표(hamboka.list.stars) 단어별 {v:1|0, t:ms} 최신 우선 (해제는 tombstone)
  *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
@@ -122,7 +123,7 @@
     }
     if (k === K.vocab) {
       var v = Core.normalizeVocab(val);
-      return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate &&
+      return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate && !v.examTime &&
         !v.poca.streak && !v.stats.answered && !v.stats.correct && !v.resetAt;
     }
     if (k === K.reward) {
@@ -676,13 +677,13 @@
     if (!document.getElementById("psyncStyle")) {
       var st = document.createElement("style");
       st.id = "psyncStyle";
-      /* 동기화 상태 칩 — 오른쪽 아래 모서리, 함보카 자체 하단 내비(.nav, 높이 54px) 바로 위에 작게.
-         study-lab 커밋 578dd80(오른쪽 아래 10px + 앱 36px)과 같은 컴팩트 배지지만, english 는 페이지 안에
-         54px 하단 내비가 있어 bottom 을 10px 로 두면 '모의시험' 탭 위에 겹친다 → 54 + 8 = 62px.
-         학습지원 앱(UA StudySupport/)은 웹뷰 바닥이 앱 탭 바에 20dp 겹치므로 같은 62px 로 내비 위에 둔다. */
+      /* 동기화 상태 칩 — 오른쪽 아래 모서리 컴팩트 배지(study-lab 커밋 578dd80 과 동일한 10px).
+         함보카 4탭 내비는 상단 세그먼트 바(B+안)로 올라가 하단에 고정 바가 없으므로 일반 브라우저는 bottom 10px.
+         학습지원 앱(UA StudySupport/)은 하단 5탭 바(56dp + 가운데 솟은 해설 원)가 웹뷰 바닥을 덮으므로
+         칩을 82px 위로 올려 5탭 바·해설 원 위에 깔끔히 띄운다(vocab.css --bottom-clear: 108px 와 같은 기준). */
       st.textContent =
-        '.psync-chip{position:fixed;right:8px;bottom:calc(62px + env(safe-area-inset-bottom));z-index:46;display:inline-flex;align-items:center;gap:3px;margin:0;padding:3px 8px;border-radius:999px;border:1px solid rgba(120,130,150,.35);background:rgba(255,253,248,.92);color:#3b4252;font:800 10px/1.2 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;box-shadow:0 1px 5px rgba(15,20,30,.16);cursor:pointer;-webkit-tap-highlight-color:transparent;opacity:.86}' +
-        'html.psync-in-app .psync-chip{bottom:calc(62px + env(safe-area-inset-bottom))}' +
+        '.psync-chip{position:fixed;right:8px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:46;display:inline-flex;align-items:center;gap:3px;margin:0;padding:3px 8px;border-radius:999px;border:1px solid rgba(120,130,150,.35);background:rgba(255,253,248,.92);color:#3b4252;font:800 10px/1.2 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;box-shadow:0 1px 5px rgba(15,20,30,.16);cursor:pointer;-webkit-tap-highlight-color:transparent;opacity:.86}' +
+        'html.psync-in-app .psync-chip{bottom:calc(82px + env(safe-area-inset-bottom))}' +
         '.psync-chip.saving{opacity:.7}' +
         '.psync-chip.error{border-color:#d97706;color:#b45309}' +
         '@media (prefers-color-scheme:dark){.psync-chip{background:rgba(27,30,38,.92);color:#e6e9f0;border-color:rgba(150,160,180,.3)}.psync-chip.error{color:#fbbf24}}' +
@@ -1080,6 +1081,7 @@
       v: 1,
       resetAt: 0,
       examDate: "",
+      examTime: "",
       selected: [],
       cards: {},
       customSets: [],
@@ -1093,6 +1095,8 @@
     if (!isObj(raw)) return d;
     d.resetAt = Math.max(0, Math.floor(num(raw.resetAt)));
     d.examDate = typeof raw.examDate === "string" ? raw.examDate : "";
+    /* 시험 시간 "HH:MM" KST — 없거나(구 기록) 잘못된 값이면 ""(미설정 · 계산할 땐 00:00) */
+    d.examTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(str(raw.examTime).trim()) ? str(raw.examTime).trim() : "";
     if (Array.isArray(raw.selected)) d.selected = raw.selected.filter(function (x) { return typeof x === "string"; });
     if (isObj(raw.cards)) {
       Object.keys(raw.cards).forEach(function (id) { if (isObj(raw.cards[id])) d.cards[id] = clone(raw.cards[id]); });
@@ -1150,6 +1154,7 @@
       var W = preferB ? B : A;
       out.selected = W.selected.slice();
       out.examDate = W.examDate;
+      out.examTime = W.examTime;
       out.poca = { streak: W.poca.streak };
       out.stats = { answered: W.stats.answered, correct: W.stats.correct };
     } else {
@@ -1158,6 +1163,8 @@
       else out.selected = (preferB ? B.selected : A.selected).slice();
 
       out.examDate = !A.examDate ? B.examDate : !B.examDate ? A.examDate : (preferB ? B.examDate : A.examDate);
+      /* examTime 도 examDate 와 같은 규칙 — 한쪽이 비어 있으면(미설정·구 기록) 있는 쪽을 살리고, 둘 다 있으면 updatedAt 최신 쪽 */
+      out.examTime = !A.examTime ? B.examTime : !B.examTime ? A.examTime : (preferB ? B.examTime : A.examTime);
       out.poca = { streak: preferB ? B.poca.streak : A.poca.streak };
       out.stats = {
         answered: Math.max(A.stats.answered, B.stats.answered),

@@ -22,7 +22,7 @@
 
 | 키 | 내용 |
 | --- | --- |
-| `omr_vocab_v1` | 함보카 앱 상태 `{v, examDate, selected[], cards{id:{state,S,D,reps,lapses,last,due}}, customSets[], poca:{streak}, pref, stats}` |
+| `omr_vocab_v1` | 함보카 앱 상태 `{v, examDate, examTime, selected[], cards{id:{state,S,D,reps,lapses,last,due}}, customSets[], poca:{streak}, pref, stats}` · `examTime`=`"HH:MM"` KST(빈 값·없음 = 미설정 → 00:00 으로 계산, 기존 기록 호환) |
 | `study_lab_poca_v1` | 포카 바인더 v2 (study-lab·함보카 공유) |
 | `study_lab_time_v1` | 공부 시간 트래킹 v1 (study-lab·함보카 공유) |
 | `omr.v1.pat` | GitHub PAT 토큰 (OMR·study-lab·english 세 앱 공통 — 한 번 넣으면 자동 동기화) |
@@ -35,15 +35,30 @@
 - 공부 시간 타이머 틱 분리(2026-12-20): `study_lab_time_v1` 에서 `total_seconds`·`bucket_seconds`·`last_active`·`updated_at` 만 바뀐 경우(공부 중 타이머 틱)는 배지를 `⏳ 저장 중` 으로 바꾸지 않고 1.5초 디바운스 타이머도 건드리지 않음 — 별도 `timeFlushMs = 45000`(45초) 주기 플래시 하나에 묶어 조용히 PUT(이미 도는 타이머는 리셋하지 않음). `reset_seq`·`spent_seq`(시청권 사용·저금통 리셋)나 다른 키 변경은 중요 변경으로 `⏳ 저장 중` → 1.5초 뒤 PUT. `pull()` 병합 차이가 타이머 틱뿐이어도 배지 유지(45초 플러시), `visibilitychange` hidden·`pagehide` 때 `dirty || timeDirty` 면 즉시 `pushNow()` 시도.
 - 요청 타임아웃·자동 재시도(2026-12-20): 모든 GitHub 요청(GET·PUT·토큰 확인)을 `fetchWithTimeout`(AbortController, `requestTimeoutMs = 15000`)으로 감싸 연결이 멈춰도 15초 뒤 `네트워크 응답 시간 초과 (15초) — 잠시 후 다시 시도해요` 로 끝낸다. `finally { S.pushing = false; }` 로 배지가 `⏳ 저장 중` 에 영구 고정되지 않고 `⚠️ 동기화 오류` 로 전환되며, 시간 초과·네트워크 오류(5xx/429 포함)면 5초 → 10초 간격 자동 재시도(`scheduleRetry`, 오류 배지 유지)로 회복 뒤 `☁ 동기화됨` 으로 복구한다.
 - 데이터 브랜치 `sync-data` 는 `study-lab` 저장소의 진행 데이터 전용 브랜치다(Pages 배포 `gh-pages` 와 분리 — sync 커밋이 Pages 빌드를 취소하지 않는다).
-- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않음
+- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않는다. `vocab.examDate`·`vocab.examTime` 은 `updatedAt` 최신 쪽 · 한쪽이 비어 있으면(미설정·구 기록) 있는 쪽을 유지한다(빈 값이 덮어쓰지 않음).
 - 화면 오른쪽 위(또는 푸터) `☁` 상태 칩을 누르면 토큰을 넣거나 지울 수 있습니다. 토큰은 어디에도 기록·전송되지 않고 이 브라우저 localStorage에만 저장됩니다.
 
 ## 테스트
 
 ```bash
-node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 — 별표 listStars 병합·resetAt 포함
+node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 — 별표 listStars 병합·resetAt·examTime 포함
 python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기화 브라우저 QA
 ```
+
+### ⏰ 함보카 시험 시간(`examTime`) + 상단 세그먼트 내비(B+안) (2026-12-20)
+
+- **시험 시간 설정**: 홈/계획의 `📅 시험일` 카드에 `시험 시간` `<input type="time">`(KST 24시간 `HH:MM`) + 빠른 칩 `00:00 · 09:00 · 10:00 · 14:00` 추가. `App.state.examTime`(빈 값 = 미설정 → `00:00` 으로 계산하므로 기존 `progress.json`·localStorage 기록 100% 호환).
+  - `parseExamStart(examDate, examTime)` = 시험일 KST 00:00 + `HH:MM`. `FSRS.grade` 클램프 `cap = examStart - 1`, `Plan.computePlan(cards, examDate, now, examTime)` · `examRefAt()` · `R(exam)` · `isMastered` · 타임라인/스캔/배너까지 전부 시험 시작 시각 기준으로 통일.
+  - 표시용 `daysLeft`(D-N·D-DAY)는 달력 날짜(KST) 기준 그대로, 시험 종료(`past`) 판정만 `now >= examStart` — 시험 당일 아침(09:00 시험이면 08:59까지)은 `D-DAY` 활성(시험 시각 기준 예측), 시험 시각이 지나면 `시험 시각이 지났어요`.
+  - 헤더 배지 `D-1 · 09:00` · 요약 `2026-12-21 (월) 09:00 시험` · 기준 `시험일(2026-12-21 09:00)` · 클램프 툴팁 `시험 전 (2026-12-21 09:00 전으로 당김)`.
+  - 효과 예: `S=0.1` 약한 카드(22:02 복습)가 22:05 기준 시험 00:00 예측 **91.6%** → 09:00 예측 **69.5%**. 스냅샷(day23/day24 80단어)로 시험 00:00 `95%+ 70/80 · 평균 97%` → 09:00 `15/80 · 평균 90%` · 10:00 `11/80`.
+  - 동기화(`sync.js` english·study-lab 동일 수정): `defaultVocab`·`normalizeVocab`(HH:MM 검증, 잘못된 값·없음 → `""`)·`mergeVocab` LWW(한쪽 빈 값은 있는 쪽 유지)·`localIsEmpty`·reset 필터에 `examTime` 반영.
+- **4탭 내비 → 상단 세그먼트 바(B+안)**: `계획 | 암기 | 학습 | 모의시험` 하단 고정바를 없애고 헤더 바로 아래 sticky 알약 세그먼트 바로 이동(Chrome·학습지원 앱 동일).
+  - 스크롤 자동 숨김: `scrollY <= 40` 항상 표시 · 아래로(`delta > 8`) 헤더 뒤로 슬라이드 숨김(`.nav-hidden`, `transform`만 사용해 레이아웃·스크롤 앵커 무충격) · 위로(`delta < -8`) 다시 표시. 탭/뷰 전환(`goTab`·`afterRender`) 때 항상 보이게 초기화, 토글 직후 240ms 가드.
+  - `--topbar-in-h`(헤더 높이)로 세그먼트 바 sticky 위치, `--topbar-h`(헤더+보이는 내비)로 암기 리스트 `.lv-bar` sticky 위치(내비 숨으면 헤더 바로 아래로).
+  - 학습지원 앱 대응: `vocab.html` 인라인 스크립트로 UA `StudySupport/` → `html.in-app` · `--bottom-clear: 108px`(일반 24px)로 `.wrap` 하단 여백 확대 → 초록 CTA·마지막 카드가 하단 5탭 바·솟은 해설 원 위로 완전히 스크롤됨. `sync.js` `.psync-chip` 은 일반 `bottom: 10px` · `html.in-app`/`psync-in-app` `bottom: 82px`.
+  - 캐시 버스터 `vocab.js?v=20261220-examtime` · `vocab.css?v=20261220-examtime` · `sync.js?v=20261220-examtime`(study-lab `index.html` 도).
+- 검증(로컬 78/78 PASS · 360×800): examTime 파싱·호환·클램프·R(exam) 91.6%→69.5% · 홈 95%+ 70/80→15/80→11/80 · 플래시 등급 버튼(어려움 6.0시간 비클램프 / 알음·쉬움 시험 전(12→16시간)) · D-Day 08:30 활성/09:00:01 past · PUT payload `vocab.examTime="09:00"`·새로고침 유지·다른 기기 pull · 옛 원격(빈 값) 덮어쓰지 않음 · 세그먼트 바 sticky/스크롤 숨김·재표시·탭 전환 초기화/in-app 5탭 오버레이(74px) 시뮬레이션에서 CTA·칩 클리어 · 콘솔 오류 0 · 가로 넘침 0. 스크린샷 `downloads/hamboka-examtime-qa/`.
 
 ### 🩹 요청 타임아웃·자동 재시도 — `⏳ 저장 중` 영구 고정 수정 (2026-12-20)
 

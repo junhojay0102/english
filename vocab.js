@@ -37,7 +37,8 @@
   /* 날짜 계산은 기기 타임존과 무관하게 항상 한국 날짜 경계(KST 00:00 · UTC+9, DST 없음)로 한다.
    * 예전에는 new Date(y, m-1, d)·setHours 로 '기기 로컬 자정'을 썼는데, UTC·해외 타임존 기기에서는
    * 시험일 경계가 몇 시간~하루 밀려서(D/N·D-DAY·시험 전 클램핑 임계값이 달라짐) 같은 상태인데도
-   * 기기마다 '시험 전'과 간격 표시가 달라졌다. */
+   * 기기마다 '시험 전'과 간격 표시가 달라졌다.
+   * 시험 시각(examTime)도 KST 벽시계 "HH:MM" 그대로 더한다 — examStart = 시험일 KST 00:00 + HH:MM. */
   const KST_OFFSET = 9 * 3600000;
   function kstDate(ms) { return new Date(ms + KST_OFFSET); } // getUTC* 가 곧 KST 벽시계
   function startOfDay(ms) { return Math.floor((ms + KST_OFFSET) / DAY) * DAY - KST_OFFSET; } // KST 00:00 의 UTC ms
@@ -49,7 +50,22 @@
     if (d.getUTCFullYear() !== p[0] || d.getUTCMonth() !== p[1] - 1 || d.getUTCDate() !== p[2]) return null;
     return ms;
   }
+  /* 시험 시간 "HH:MM"(24시간, KST) — 잘못된 값·빈 값은 ""(미설정)으로 보고, 계산할 때는 00:00으로 본다.
+   * 기존 progress.json·localStorage 기록에는 examTime 이 없으므로 빈 값 = 00:00 으로 100% 호환된다. */
+  function validExamTime(s) {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(s == null ? "" : s).trim());
+    return m ? m[1] + ":" + m[2] : "";
+  }
+  function normExamTime(s) { return validExamTime(s) || "00:00"; }
+  /* 시험 시작 시각(UTC ms) — 시험일 KST 00:00 + HH:MM. examDate 가 없으면 null */
+  function parseExamStart(examDateStr, examTimeStr) {
+    const day = parseDateStr(examDateStr);
+    if (day == null) return null;
+    const t = normExamTime(examTimeStr).split(":");
+    return day + Number(t[0]) * 3600000 + Number(t[1]) * 60000;
+  }
   function dateStr(ms) { const d = kstDate(ms); return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()); }
+  function dateTimeStr(ms) { const d = kstDate(ms); return dateStr(ms) + " " + pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()); }
   function weekdayStr(ms) { return ["일", "월", "화", "수", "목", "금", "토"][kstDate(ms).getUTCDay()]; }
   function fmtDate(ms) {
     const d = kstDate(ms);
@@ -114,8 +130,8 @@
       return (S / FACTOR) * (Math.pow(rr, 1 / DECAY) - 1);
     }
 
-    /* grade(card, g, now, examStart) → 새 카드 상태(순수). examStart(시험일 00:00)가 있으면
-     * 다음 복습이 시험일 전으로 클램핑된다. */
+    /* grade(card, g, now, examStart) → 새 카드 상태(순수). examStart(시험 시작 시각 ms)가 있으면
+     * 다음 복습이 시험 시작 직전으로 클램핑된다. */
     function grade(card, g, now, examStart) {
       const c = card && typeof card === "object" ? card : newCard();
       const cg = clamp(Math.round(g), 1, 4);
@@ -156,7 +172,7 @@
         const iv = Math.max(intervalDays(S, TARGET), floor);
         due = now + iv * DAY;
         if (examStart) {
-          const cap = examStart - 1; // 시험일 00:00 직전까지
+          const cap = examStart - 1; // 시험 시작 시각 직전까지
           if (cap > now && due > cap) due = cap;
         }
       }
@@ -210,7 +226,7 @@
       if (!examStart) return rNow(card, Date.now());
       return FSRS.retrievability(Math.max(0, (examStart - card.last) / DAY), card.S);
     }
-    /* 목표 기준 기억률 — 시험일이 미래(examStart)면 시험일 00:00 예측 R(exam), 없으면(시험일 없음·D-Day) 지금 R(now).
+    /* 목표 기준 기억률 — 시험 시작 시각이 미래(examStart)면 시험 시각 예측 R(exam), 없으면(시험일 없음·시험 시작 후) 지금 R(now).
      * '95%+ 완전암기' · DAY 평균 · D-1 약점 · D-Day 스캔 · D-1 배너 · 오늘 플랜 큐가 전부 이 하나의 기준을 쓴다. */
     function targetR(card, now, examStart) {
       if (!card || !card.reps || !(card.S > 0)) return 0;
@@ -229,13 +245,17 @@
     }
     const STATUS_LABEL = { new: "미학습", learning: "학습중", due: "복습예정", mastered: "95%+ 완전암기" };
 
-    function computePlan(cards, examDateStr, now) {
+    function computePlan(cards, examDateStr, now, examTimeStr) {
       const list = cards || [];
       const todayStart = startOfDay(now);
-      const examStart = parseDateStr(examDateStr);
-      const daysLeft = examStart == null ? null : Math.round((examStart - todayStart) / DAY);
-      /* 시험일 예측 기준은 시험일이 오늘 이후(daysLeft ≥ 1)일 때만 — D-Day(daysLeft 0)는 시험 당일이므로 지금 기준(R(now)) */
-      const examRef = (daysLeft != null && daysLeft > 0) ? examStart : null;
+      const examStart = parseExamStart(examDateStr, examTimeStr); // 시험 시작 시각(KST HH:MM 반영)
+      /* 표시용 D-N 은 달력 날짜(KST) 기준 — 시험 시각이 몇 시든 그날은 D-DAY */
+      const examDayStart = examStart == null ? null : startOfDay(examStart);
+      const daysLeft = examStart == null ? null : Math.round((examDayStart - todayStart) / DAY);
+      /* 시험 종료 판정은 시험 시작 시각 기준 — 시험 당일이라도 시험 시각 전(09:00 시험이면 그날 08:59)까지는 시험 전 */
+      const examOver = examStart != null && now >= examStart;
+      /* 시험 예측 기준은 시험 시작 전이면 시험 시각(examStart) — D-DAY 당일 아침(시험 전)도 시험 시각 예측 R(exam). 시험 시작 후에는 지금 기준 R(now) */
+      const examRef = (examStart != null && !examOver) ? examStart : null;
 
       let learned = 0, mastered = 0, sumR = 0, sumTarget = 0;
       const dueNow = [], unseen = [], weakLearned = [];
@@ -257,7 +277,7 @@
       let focus = "none";
       if (!total) focus = "empty";
       else if (daysLeft == null) focus = "none";
-      else if (daysLeft < 0) focus = "past";
+      else if (daysLeft < 0 || examOver) focus = "past";
       else if (daysLeft === 0) focus = "dday";
       else if (daysLeft === 1) focus = "d1";
       else focus = "normal";
@@ -329,7 +349,7 @@
         d1Scan = timeline.length ? timeline[timeline.length - 1].remaining : weakNow;
         ddayScan = d1Scan;
       } else if (daysLeft === 0) {
-        ddayScan = weakNow;
+        ddayScan = examRef ? weakTarget : weakNow; // 시험 시각 전이면 시험 시각 기준, 시험 시작 후면 지금 기준
       } else if (daysLeft === 1) {
         d1Scan = weakNow;
         ddayScan = weakNow;
@@ -344,7 +364,7 @@
       } else if (focus === "none") {
         push("ok", "📅", "시험일을 입력하면 D-N과 95%(R=0.95) 역산 루틴을 자동으로 계산해요.");
       } else if (focus === "past") {
-        push("warn", "⏰", "시험일이 지났어요. 새 시험일을 입력해 주세요.");
+        push("warn", "⏰", "시험 시각이 지났어요. 새 시험일·시간을 입력해 주세요.");
       } else if (focus === "dday") {
         if (weakTarget === 0) push("ok", "🎉", "모든 단어가 95%+ 완전암기예요. 시험 잘 보세요!");
         else push("warn", "🔥", "시험 당일! 아직 완전암기 아닌 " + weakTarget + "개만 압축 스캔하고 시험 보러 가요.");
@@ -372,7 +392,7 @@
       }
 
       return {
-        now: now, todayStart: todayStart, examStart: examStart, examRef: examRef,
+        now: now, todayStart: todayStart, examStart: examStart, examRef: examRef, examOver: examOver,
         daysLeft: daysLeft, total: total, learned: learned, mastered: mastered,
         avgRetention: avgRetention, avgTargetRetention: avgTargetRetention,
         unseenCount: unseen.length, dueNowCount: dueNow.length,
@@ -710,7 +730,7 @@
   })();
 
   /* Node 단위 테스트용 내보내기 (브라우저에서는 window.VocabCore) */
-  root.VocabCore = { FSRS: FSRS, Plan: Plan, Poca: Poca, _util: { clamp: clamp, parseDateStr: parseDateStr, dateStr: dateStr, startOfDay: startOfDay, fmtInterval: fmtInterval, levenshtein: levenshtein, shuffle: shuffle } };
+  root.VocabCore = { FSRS: FSRS, Plan: Plan, Poca: Poca, _util: { clamp: clamp, parseDateStr: parseDateStr, dateStr: dateStr, dateTimeStr: dateTimeStr, startOfDay: startOfDay, validExamTime: validExamTime, normExamTime: normExamTime, parseExamStart: parseExamStart, fmtInterval: fmtInterval, levenshtein: levenshtein, shuffle: shuffle } };
   if (typeof module !== "undefined" && module.exports) module.exports = root.VocabCore;
   if (typeof document === "undefined") return; // Node에서는 여기까지
 
@@ -940,7 +960,7 @@
 
   function defaultState() {
     return {
-      v: 1, examDate: "", selected: [], cards: {}, customSets: [],
+      v: 1, examDate: "", examTime: "", selected: [], cards: {}, customSets: [],
       poca: { streak: 0 },
       pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
       stats: { answered: 0, correct: 0 },
@@ -953,6 +973,7 @@
     try { raw = JSON.parse(localStorage.getItem(APP_KEY) || "null"); } catch (e) { raw = null; }
     if (!raw || typeof raw !== "object") return def;
     def.examDate = typeof raw.examDate === "string" ? raw.examDate : "";
+    def.examTime = validExamTime(raw.examTime); // 없거나 잘못된 값 → ""(미설정 · 00:00 으로 계산)
     def.selected = Array.isArray(raw.selected) ? raw.selected.filter(function (x) { return typeof x === "string"; }) : [];
     def.cards = (raw.cards && typeof raw.cards === "object") ? raw.cards : {};
     def.customSets = Array.isArray(raw.customSets) ? raw.customSets : [];
@@ -1073,9 +1094,9 @@
   }
   function selectedRecs() { return selectedCards().map(recOf); }
   function examRefAt(now) {
-    const ms = parseDateStr(App.state.examDate);
+    const ms = parseExamStart(App.state.examDate, App.state.examTime);
     if (ms == null) return null;
-    return ms > startOfDay(now) ? ms : null; // 시험일이 오늘 이후일 때만 '시험일 예측' 기준 — D-Day는 지금 기준
+    return ms > now ? ms : null; // 시험 시작 전이면 '시험 시각 예측' 기준 — 시험 시작 후에는 지금 기준
   }
   function gradeCard(card, g) {
     const now = Date.now();
@@ -1407,7 +1428,7 @@
     const now = Date.now();
     const recs = selectedRecs();
     if (!recs.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
-    const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const plan = Plan.computePlan(recs, App.state.examDate, now, App.state.examTime);
     const q = Plan.queueFor(recs, plan, now);
     if (!q.ids.length) {
       if (plan.focus === "dday" || plan.focus === "d1" || plan.mastered >= plan.total) toast("🎉 오늘 할 복습·새 단어가 없어요! 모든 단어가 95%+예요.");
@@ -1795,28 +1816,33 @@
     const sel = selectedSets();
     const cards = selectedCards();
     const recs = cards.map(recOf);
-    const plan = Plan.computePlan(recs, App.state.examDate, now);
-    const examStart = parseDateStr(App.state.examDate);
+    const plan = Plan.computePlan(recs, App.state.examDate, now, App.state.examTime);
+    const examStart = parseExamStart(App.state.examDate, App.state.examTime);
+    const examTimeVal = validExamTime(App.state.examTime); // "" = 미설정(00:00 기준)
+    const effExamTime = examTimeVal || "00:00";
 
     let ddayText = "시험일 입력", ddayCls = "past";
+    let ddayTime = "";
     if (plan.daysLeft != null) {
       if (plan.daysLeft > 3) { ddayText = "D-" + plan.daysLeft; ddayCls = ""; }
       else if (plan.daysLeft > 0) { ddayText = "D-" + plan.daysLeft; ddayCls = "soon"; }
-      else if (plan.daysLeft === 0) { ddayText = "D-DAY"; ddayCls = "today"; }
+      else if (plan.daysLeft === 0) { ddayText = "D-DAY"; ddayCls = plan.focus === "past" ? "past" : "today"; }
       else { ddayText = "D+" + (-plan.daysLeft); ddayCls = "past"; }
+      if (examTimeVal && plan.daysLeft >= 0) ddayTime = examTimeVal;
     }
     let examSub;
     if (examStart != null) {
-      examSub = dateStr(examStart) + " (" + weekdayStr(examStart) + ") 시험 · 남은 " + plan.daysLeft + "일 · 목표 기억률 95% (R=0.95) · FSRS 시험일 역산";
+      examSub = dateStr(examStart) + " (" + weekdayStr(examStart) + ")" + (examTimeVal ? " " + examTimeVal : "") + " 시험 · 남은 " + plan.daysLeft + "일 · 목표 기억률 95% (R=0.95) · FSRS 시험일 역산" +
+        (examTimeVal ? "" : " · 시험 시간 미입력(00:00 기준)");
     } else {
       examSub = "시험일을 넣으면 D-N과 목표 기억률 95% 역산 루틴을 자동 계산해요.";
     }
 
-    // D-1 · D-Day — 시뮬레이션(매일 Good 가정) "예상" 수치라 일반·D-1에서는 문구에 '예상'을 명시. D-Day 당일의 D-Day 스캔은 지금 기준 weakNow.
+    // D-1 · D-Day — 시뮬레이션(매일 Good 가정) "예상" 수치라 일반·D-1에서는 문구에 '예상'을 명시. D-Day 스캔은 시험 시각 전이면 시험 시각 기준(weakTarget), 시험 시작 후면 지금 기준(weakNow).
     const d1Txt = plan.d1Scan == null ? "—" : String(plan.d1Scan);
     const ddayTxt = plan.ddayScan == null ? "—" : String(plan.ddayScan);
     const d1Note = plan.focus === "dday" ? "D-1은 지났어요" : (plan.focus === "normal" || plan.focus === "d1") ? "루틴 후 시험일 95% 미만 예상" : (plan.focus === "past" ? "새 시험일을 입력하세요" : "시험일 입력 시 계산");
-    const ddayNote = plan.focus === "dday" ? "지금 완전암기 아닌" : (plan.focus === "normal" || plan.focus === "d1") ? "마지막 점검 예상" : (plan.focus === "past" ? "새 시험일을 입력하세요" : "시험일 입력 시 계산");
+    const ddayNote = plan.focus === "dday" ? (plan.examRef ? "시험 " + effExamTime + " 기준 95% 미만" : "지금 완전암기 아닌") : (plan.focus === "normal" || plan.focus === "d1") ? "마지막 점검 예상" : (plan.focus === "past" ? "새 시험일을 입력하세요" : "시험일 입력 시 계산");
 
     // 타임라인
     let timeline = "";
@@ -1842,9 +1868,11 @@
     // 기준 안내 — 95%+ 완전암기·평균·D-1 약점·D-Day 스캔·오늘 플랜이 같은 기준임을 명시
     let basisTxt;
     if (plan.examRef) {
-      basisTxt = "기준: 시험일(" + dateStr(plan.examRef) + ") 예측 기억률 — 95%+·평균·D-1 약점·스캔 모두 같은 기준 · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
+      basisTxt = "기준: 시험일(" + dateTimeStr(plan.examRef) + ") 예측 기억률 — 95%+·평균·D-1 약점·스캔 모두 같은 기준 · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
     } else if (plan.focus === "dday") {
       basisTxt = "기준: 지금 기억률 (시험 당일 — 지금 기준으로 스캔) · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
+    } else if (plan.focus === "past") {
+      basisTxt = "기준: 지금 기억률 (시험 시각이 지났어요 — 새 시험일·시간을 입력하면 시험일 예측으로 계산해요) · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
     } else {
       basisTxt = "기준: 지금 기억률 — 시험일을 넣으면 시험일 예측 기준으로 계산해요";
     }
@@ -1868,7 +1896,7 @@
       const rateLabel = plan.examRef ? ("시험일 " + avgTarget + "%") : ("현재 " + avgNow + "%");
       const rateCls = "dr" + (plan.examRef ? ((learned > 0 && avgTarget < 95) ? " below" : "") : (avgNow < 50 ? " low" : ""));
       const rateTitle = plan.examRef
-        ? ("시험일(" + dateStr(plan.examRef) + ") 예측 기억률 평균 " + avgTarget + "% · 95%+ = 복습 대기 아니고 시험일 예측 95% 이상 " + mastered + "개 · 지금 기억률 평균 " + avgNow + "%")
+        ? ("시험일(" + dateTimeStr(plan.examRef) + ") 예측 기억률 평균 " + avgTarget + "% · 95%+ = 복습 대기 아니고 시험일 예측 95% 이상 " + mastered + "개 · 지금 기억률 평균 " + avgNow + "%")
         : ("지금 기억률 R(now) 평균 " + avgNow + "% · 95%+ = 복습 대기 아니고 지금 95% 이상 " + mastered + "개");
       return '<li><label class="day-row ' + (isSel ? "sel " : "") + (s.custom ? "custom" : "") + '">' +
         '<input type="checkbox" data-act="toggleDay" data-id="' + esc(s.id) + '" ' + (isSel ? "checked" : "") + ' aria-label="' + esc(s.name) + ' 선택">' +
@@ -1882,13 +1910,23 @@
 
     return '' +
       '<section class="card exam-card">' +
-        '<div class="card-head"><h2>📅 시험일</h2><span class="dday ' + ddayCls + '">' + ddayText + '</span></div>' +
-        '<div class="exam-row"><input type="date" id="examDate" data-act="examDate" value="' + esc(App.state.examDate || "") + '" aria-label="시험일"></div>' +
+        '<div class="card-head"><h2>📅 시험일</h2><span class="dday ' + ddayCls + (ddayTime ? ' has-time' : '') + '">' + ddayText + (ddayTime ? ' · ' + ddayTime : '') + '</span></div>' +
+        '<div class="exam-row">' +
+          '<input type="date" id="examDate" data-act="examDate" value="' + esc(App.state.examDate || "") + '" aria-label="시험일">' +
+          '<input type="time" id="examTime" data-act="examTime" value="' + esc(effExamTime) + '" step="60" title="시험 시간 (한국 시간 KST)" aria-label="시험 시간(한국 시간 KST)">' +
+        '</div>' +
         '<div class="chips" style="margin-top:8px">' +
           '<button class="chip" data-act="examChip" data-days="1">내일</button>' +
           '<button class="chip" data-act="examChip" data-days="3">3일 뒤</button>' +
           '<button class="chip" data-act="examChip" data-days="7">7일 뒤</button>' +
           '<button class="chip" data-act="examChip" data-days="14">14일 뒤</button>' +
+        '</div>' +
+        '<div class="chips time-chips">' +
+          '<span class="time-lab">시험 시간</span>' +
+          ['00:00', '09:00', '10:00', '14:00'].map(function (t) {
+            const on = effExamTime === t;
+            return '<button class="chip' + (on ? ' on' : '') + '" data-act="examTimeChip" data-time="' + t + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + t + '</button>';
+          }).join("") +
         '</div>' +
         '<div class="exam-sub">' + esc(examSub) + '</div>' +
       '</section>' +
@@ -1904,7 +1942,7 @@
         warningsHTML +
         '<div class="d1-row">' +
           '<div class="d1-box d1" title="오늘 루틴(매일 Good 가정)을 마친 뒤 D-1 시점의 시험일 예측 95% 미만 예상 수 · 지금 시험일 기준 95% 미만은 ' + plan.weakTarget + '개"><b>D-1 약점 압축</b><em>' + d1Txt + '</em>개 · ' + esc(d1Note) + '</div>' +
-          '<div class="d1-box dday" title="D-Day 시점의 시험일 예측(또는 D-Day 당일 지금 기준) 95% 미만 예상 수 · 지금 시험일 기준 95% 미만은 ' + plan.weakTarget + '개"><b>D-Day 최종 스캔</b><em>' + ddayTxt + '</em>개 · ' + esc(ddayNote) + '</div>' +
+          '<div class="d1-box dday" title="시험 시각 예측(시험 시작 후에는 지금 기준) 95% 미만 예상 수 · 지금 시험일 기준 95% 미만은 ' + plan.weakTarget + '개"><b>D-Day 최종 스캔</b><em>' + ddayTxt + '</em>개 · ' + esc(ddayNote) + '</div>' +
         '</div>' +
         timeline +
         '<button class="btn primary block" style="margin-top:10px" data-act="startPlan" ' + startDisabled + '>' + esc(startCopy.btn) + '</button>' +
@@ -2061,7 +2099,7 @@
     if (!cards.length) return noSelectionHTML();
     const now = Date.now();
     const recs = cards.map(recOf);
-    const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const plan = Plan.computePlan(recs, App.state.examDate, now, App.state.examTime);
     const q = Plan.queueFor(recs, plan, now);
     const startCopy = planStartCopy(plan, q);
     const clozeCount = cards.filter(function (c) { return !!c.example; }).length;
@@ -2119,7 +2157,7 @@
       let sub;
       if (pv.clamped) sub = '<span class="g-clamp">시험 전</span><span class="g-nat">(' + esc(nat) + ')</span>';
       else sub = '<span class="g-val">' + esc(eff) + '</span>';
-      const tip = x[0] + ' → ' + (pv.clamped ? '시험 전 (시험일 00:00 전으로 당김) · 원래 간격 ' + nat : eff + ' 후');
+      const tip = x[0] + ' → ' + (pv.clamped ? '시험 전 (' + dateTimeStr(examStart) + ' 전으로 당김) · 원래 간격 ' + nat : eff + ' 후');
       return '<button class="grade ' + x[2] + '" data-act="grade" data-g="' + x[1] + '" title="' + esc(tip) + '"><b>' + x[0] + '</b><small>' + sub + '</small></button>';
     }).join("") + '</div>';
 
@@ -2487,12 +2525,14 @@
     const el = document.getElementById("nav");
     if (!el) return;
     const tab = App.ui.tab;
-    el.className = "nav";
+    /* 상단 세그먼트 바(B+안) — 스크롤로 숨은 상태(navCollapsed)는 재렌더해도 유지 */
+    el.className = "nav" + (navCollapsed ? " nav-hidden" : "");
+    el.setAttribute("aria-hidden", navCollapsed ? "true" : "false");
     el.innerHTML = '<div class="nav-in">' +
-      '<button class="' + (tab === "home" ? "on" : "") + '" data-act="tab" data-tab="home" aria-label="계획"><span class="ni">🗓️</span>계획</button>' +
-      '<button class="' + (tab === "list" ? "on" : "") + '" data-act="tab" data-tab="list" aria-label="암기 리스트"><span class="ni">📖</span>암기</button>' +
-      '<button class="' + (tab === "learn" ? "on" : "") + '" data-act="tab" data-tab="learn" aria-label="학습"><span class="ni">🎯</span>학습</button>' +
-      '<button class="' + (tab === "exam" ? "on" : "") + '" data-act="tab" data-tab="exam" aria-label="모의시험"><span class="ni">📝</span>모의시험</button>' +
+      '<button class="' + (tab === "home" ? "on" : "") + '" data-act="tab" data-tab="home" aria-label="계획"' + (navCollapsed ? ' tabindex="-1"' : '') + '><span class="ni">🗓️</span>계획</button>' +
+      '<button class="' + (tab === "list" ? "on" : "") + '" data-act="tab" data-tab="list" aria-label="암기 리스트"' + (navCollapsed ? ' tabindex="-1"' : '') + '><span class="ni">📖</span>암기</button>' +
+      '<button class="' + (tab === "learn" ? "on" : "") + '" data-act="tab" data-tab="learn" aria-label="학습"' + (navCollapsed ? ' tabindex="-1"' : '') + '><span class="ni">🎯</span>학습</button>' +
+      '<button class="' + (tab === "exam" ? "on" : "") + '" data-act="tab" data-tab="exam" aria-label="모의시험"' + (navCollapsed ? ' tabindex="-1"' : '') + '><span class="ni">📝</span>모의시험</button>' +
       '</div>';
   }
 
@@ -2575,7 +2615,7 @@
     const view = App.ui.view;
     const changed = App.ui._lastView !== view;
     App.ui._lastView = view;
-    if (changed) { try { window.scrollTo(0, 0); } catch (e) { /* */ } }
+    if (changed) { try { window.scrollTo(0, 0); } catch (e) { /* */ } revealNav(); }
     const s = App.ui.session;
     if (view === "session" && s && !s.answered && (s.mode === "spell" || (s.mode === "cloze" && s.clozeInput === "type"))) {
       const inp = document.getElementById(s.mode === "spell" ? "spellInput" : "clozeInput");
@@ -2604,6 +2644,7 @@
     else if (tab === "learn") { App.ui.view = "learnMenu"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
     else { App.ui.view = "examSetup"; App.ui.exam = null; App.ui.session = null; App.ui.blinker = null; }
     render();
+    revealNav(); /* 탭 전환 때는 항상 맨 위 세그먼트 바를 보이게 초기화 */
   }
   function exitSession() {
     App.ui.session = null; App.ui.view = "learnMenu"; App.ui.tab = "learn";
@@ -2618,6 +2659,11 @@
     const now = Date.now();
     const ms = startOfDay(now) + days * DAY;
     App.state.examDate = dateStr(ms);
+    saveState();
+    render();
+  }
+  function setExamTime(t) {
+    App.state.examTime = validExamTime(t); // 빈 값·잘못된 값 → ""(미설정 · 00:00 기준)
     saveState();
     render();
   }
@@ -2659,7 +2705,9 @@
       case "tab": goTab(ds.tab); return;
       case "reload": App.loadError = null; initData(); return;
       case "examDate": return; // change 이벤트에서 처리
+      case "examTime": return; // change 이벤트에서 처리
       case "examChip": setExamFromDays(Number(ds.days) || 7); return;
+      case "examTimeChip": setExamTime(ds.time); return;
       case "selectAll": App.state.selected = App.sets.map(function (s) { return s.id; }); saveState(); render(); toast("전체 " + App.sets.length + "세트(" + App.allCards.length + "단어)를 선택했어요."); return;
       case "selectNone": App.state.selected = []; saveState(); render(); return;
       case "startPlan": startPlan(); return;
@@ -2779,7 +2827,7 @@
     const el = t.closest("[data-act]");
     if (el) {
       const act = el.getAttribute("data-act");
-      if (act === "toggleDay" || act === "examDate") return; // change 이벤트 전용
+      if (act === "toggleDay" || act === "examDate" || act === "examTime") return; // change 이벤트 전용
       handleAct(act, el, e);
       return;
     }
@@ -2797,6 +2845,13 @@
     if (act === "examDate") {
       const v = t.value || "";
       App.state.examDate = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "";
+      saveState();
+      render();
+      return;
+    }
+    if (act === "examTime") {
+      const v = t.value || "";
+      App.state.examTime = validExamTime(v); // 빈 값 → ""(미설정) · 다시 00:00 기준
       saveState();
       render();
       return;
@@ -2869,13 +2924,62 @@
     document.addEventListener("touchmove", onTouchMove, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: false });
     window.addEventListener("resize", measureTopbar);
+    window.addEventListener("scroll", onWindowScroll, { passive: true });
   }
-  /* 상단 고정 바(.topbar) 높이를 CSS 변수 --topbar-h 로 — 암기 리스트의 sticky 컨트롤 바가 바로 아래에 붙는다 */
+  /* 상단 고정 바(.topbar) 높이를 CSS 변수로 —
+   *  --topbar-in-h : 상단 세그먼트 내비(.nav)가 sticky 로 붙는 높이(헤더 높이)
+   *  --topbar-h    : 암기 리스트의 sticky 컨트롤 바(.lv-bar)가 붙는 높이 — 헤더 + 보이는 내비 높이 */
   function measureTopbar() {
     try {
       const tb = document.querySelector(".topbar");
-      if (tb) document.documentElement.style.setProperty("--topbar-h", Math.round(tb.getBoundingClientRect().height) + "px");
+      if (!tb) return;
+      const th = Math.round(tb.getBoundingClientRect().height);
+      const rootStyle = document.documentElement.style;
+      rootStyle.setProperty("--topbar-in-h", th + "px");
+      const navEl = document.getElementById("nav");
+      const nh = (navEl && !navCollapsed) ? Math.round(navEl.getBoundingClientRect().height) : 0;
+      rootStyle.setProperty("--topbar-h", (th + nh) + "px");
     } catch (e) { /* */ }
+  }
+
+  /* ── 상단 세그먼트 내비 자동 숨김 (B+안) ──
+   * 맨 위(scrollY <= 40)에서는 항상 보이고, 아래로 스크롤(delta > 8)하면 헤더 뒤로 슬라이드해 숨고,
+   * 위로 스크롤(delta < -8)하면 다시 나타난다. transform/opacity 만 바꿔 layout·scroll anchoring 충격이 없다.
+   * 탭 전환·뷰 전환(afterRender / goTab)에서는 항상 보이게 초기화하고,
+   * 토글 직후 잠깐(240ms)은 스크롤 이벤트를 무시해 당김 새로고침·작은 레이아웃 변화로 깜박이지 않게 한다. */
+  let navCollapsed = false, navLastY = 0, navRaf = 0, navGuardUntil = 0;
+  const NAV_TOP_SHOW = 40, NAV_DELTA = 8, NAV_GUARD_MS = 240;
+  function navNow() { return (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now(); }
+  function setNavCollapsed(h) {
+    const navEl = document.getElementById("nav");
+    if (!navEl || navCollapsed === h) return;
+    navCollapsed = !!h;
+    navEl.classList.toggle("nav-hidden", navCollapsed);
+    navEl.setAttribute("aria-hidden", navCollapsed ? "true" : "false");
+    Array.prototype.forEach.call(navEl.querySelectorAll("button"), function (btn) { btn.tabIndex = navCollapsed ? -1 : 0; });
+    measureTopbar();
+  }
+  function navResetBaseline() {
+    navLastY = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
+    navGuardUntil = navNow() + NAV_GUARD_MS;
+  }
+  function revealNav() {
+    setNavCollapsed(false);
+    navResetBaseline();
+    measureTopbar();
+  }
+  function onWindowScroll() {
+    if (navRaf) return;
+    navRaf = requestAnimationFrame(function () {
+      navRaf = 0;
+      const y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
+      if (navNow() < navGuardUntil) { navLastY = y; return; }
+      const dy = y - navLastY;
+      if (y <= NAV_TOP_SHOW) setNavCollapsed(false);
+      else if (dy > NAV_DELTA) setNavCollapsed(true);
+      else if (dy < -NAV_DELTA) setNavCollapsed(false);
+      navLastY = y;
+    });
   }
 
   /* =====================================================================
