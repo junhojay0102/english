@@ -1842,7 +1842,7 @@
       const pct = cnt ? Math.round(learned / cnt * 100) : 0;
       const label = s.custom ? esc(s.name) : ("DAY " + pad2(s.day));
       const rateLabel = plan.examRef ? ("시험일 " + avgTarget + "%") : ("현재 " + avgNow + "%");
-      const rateCls = "dr" + (plan.examRef ? (avgTarget < 95 ? " below" : "") : (avgNow < 50 ? " low" : ""));
+      const rateCls = "dr" + (plan.examRef ? ((learned > 0 && avgTarget < 95) ? " below" : "") : (avgNow < 50 ? " low" : ""));
       const rateTitle = plan.examRef
         ? ("시험일(" + dateStr(plan.examRef) + ") 예측 기억률 평균 " + avgTarget + "% · 95%+ = 복습 대기 아니고 시험일 예측 95% 이상 " + mastered + "개 · 지금 기억률 평균 " + avgNow + "%")
         : ("지금 기억률 R(now) 평균 " + avgNow + "% · 95%+ = 복습 대기 아니고 지금 95% 이상 " + mastered + "개");
