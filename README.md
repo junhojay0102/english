@@ -45,6 +45,17 @@ node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 �
 python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기화 브라우저 QA
 ```
 
+### 🃏 플래시카드 포카 조각 누적 버그 수정 (`flashGrade` → `noteAnswer`) (2026-12-21)
+
+- 증상: `vocab.js` 의 `flashGrade(g)` 가 `gradeCard(card, g)` 만 호출하고 `noteAnswer(correct)` 를 부르지 않아, 플래시카드의 `알음`(3)·`쉬움`(4) 정답이 `App.state.stats`(answered/correct) 와 `App.state.poca.streak`(정답 20개 누적 = 포카 조각 1개)에 반영되지 않았다(4지선다·빈칸·받아쓰기 `finishAnswer` 와 모의시험 `finishExam` 은 이미 호출 중).
+- 수정(`vocab.js`): `flashGrade(g)` 에서 `gradeCard(card, g)` · `const correct = g >= 3;` 바로 뒤에 **`noteAnswer(correct);`** 추가.
+  - `알음`(3)·`쉬움`(4) → `stats.answered`+1 · `stats.correct`+1 · `Poca.recordCorrect(App.state.poca.streak)` → streak+1, 스트립 `n/20` 갱신, 19→20 이면 조각 지급(`ENG_STREAK_n`, `study_lab_poca_v1`) + `새 포카 조각!` 팝업.
+  - `모름`(1)·`어려움`(2) → `stats.answered`+1 만, streak 는 **그대로 유지**(누적 방식 — 초기화 없음).
+  - `noteAnswer()` 는 `render()` 를 부르지 않고 `saveState()`·`renderPocaStrip()`·(조각 지급 시) `renderModals()` 만 수행 → 카드 전체 재렌더/깜빡임 없음 · `activeSession`(▶ 이어하기) 은 뒤이어 `saveActiveSessionFromUi(s)` 로 `idx+1` 스냅샷 저장(드롭 없음).
+  - 세션 마지막 카드에서 조각이 지급돼도 `clearActiveSession()` → `render()` 순서에서 `renderModals()` 가 `App.ui.award` 를 그대로 그려 완료 요약 화면 위에 팝업이 정상 표시된다. `sync-data`·`data/progress.json` 은 수정하지 않음(소급 지급 없음).
+- 캐시 버스터 `vocab.html` `vocab.js?v=20261221-flashpoca`.
+- 검증(360×800 · mocked api.github.com · 터치 CDP 스와이프·이어하기 회귀 포함): 로컬 QA 49/49 PASS — streak 10 에서 `어려움`·`모름` → streak 10 유지·스트립 10/20 / `알음` → 11·11/20 / `쉬움` → 12·12/20 · streak 19 에서 `알음` → streak 0·`ENG_STREAK_1` 지급·조각 +1·`🎉 새 포카 조각! 1/4 조각` 팝업·activeSession idx 1 유지 · 40단어 마지막 카드에서 20번째 정답 → 완료 요약 + 팝업 정상·activeSession tombstone · 스와이프(좌 -60 모름 / 짧은 -30 스냅백 / 우 +60 알음) + 탭 전환·새로고침 이어하기 · 콘솔 오류 0 · 가로 넘침 0. 스크린샷 `downloads/hamboka-flashpoca-qa/`.
+
 ### 👆 플래시카드 모름/알음 스와이프 개선 (2026-12-20)
 
 - 증상: 플래시카드에서 왼쪽 스와이프 `← 모름`(flashGrade 1)이 잘 안 먹힘 — 짧은 플릭이 임계값(`|dx| > 70 && |dx| > |dy| * 1.4`)에 걸리고, 카드가 손가락을 따라오지 않았으며, Android WebView 가로 제스처나 `touchcancel` 에 대한 정리·마우스 드래그 지원이 없었다.

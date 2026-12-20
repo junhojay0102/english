@@ -1583,6 +1583,7 @@
     const pv = FSRS.previewInfo(App.state.cards[card.id] || null, g, now, examStart);
     gradeCard(card, g);
     const correct = g >= 3;
+    noteAnswer(correct); /* 🃏 플래시카드도 포카 조각 누적(streak)·stats 반영 — 알음/쉬움(g>=3)만 +1, 모름/어려움은 streak 유지 */
     if (correct) s.correctCount++;
     else { s.wrongCount++; if (s.wrongIds.indexOf(card.id) < 0) s.wrongIds.push(card.id); }
     s.record.push({ cardId: card.id, correct: correct, g: g });
