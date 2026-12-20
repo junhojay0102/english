@@ -15,7 +15,7 @@
 | `vocab.html` · `vocab.js` · `vocab.css` | 함보카 VoCat×FSRS 95% 영단어 (클래스카드 '함보카 01' DAY 01~30 · 1,202단어) + 📖 암기 리스트(비퀴즈 훑어보기) |
 | `data/hamboka.json` | 함보카 01 단어 데이터 |
 | `assets/poca/*.webp` | 포카 조각 팝업용 카드 이미지 (시즌 1 5장 + 시즌 2 5장) |
-| `sync.js` | GitHub 실시간 진척도 동기화 (사진·공부 시간·학습 상태 → `junhojay0102/study-lab` `data/progress.json`) |
+| `sync.js` | GitHub 실시간 진척도 동기화 (사진·공부 시간·학습 상태 → `junhojay0102/study-lab` `sync-data` 브랜치 `data/progress.json`) |
 | `.nojekyll` | GitHub Pages Jekyll 비활성화 |
 
 ## 저장소 (localStorage — `junhojay0102.github.io` 공통 오리진)
@@ -30,8 +30,9 @@
 
 ## 동기화 (`sync.js`)
 
-- 읽기: `https://junhojay0102.github.io/study-lab/data/progress.json` (토큰 없이 공개 읽기)
-- 쓰기: GitHub Contents API `PUT /repos/junhojay0102/study-lab/contents/data/progress.json` (`omr.v1.pat` 토큰이 있을 때만, 변경 후 ~1.5초 디바운스)
+- 읽기: GitHub Contents API `GET https://api.github.com/repos/junhojay0102/study-lab/contents/data/progress.json?ref=sync-data` (토큰 없이 공개 읽기 — 무인증 60회/시, 토큰 있으면 5000회/시 · 토큰이 401/403 이면 무인증 폴백 · `raw.githubusercontent.com` 미사용)
+- 쓰기: GitHub Contents API `PUT /repos/junhojay0102/study-lab/contents/data/progress.json` (`branch: "sync-data"`, `omr.v1.pat` 토큰이 있을 때만, 변경 후 ~1.5초 디바운스)
+- 데이터 브랜치 `sync-data` 는 `study-lab` 저장소의 진행 데이터 전용 브랜치다(Pages 배포 `gh-pages` 와 분리 — sync 커밋이 Pages 빌드를 취소하지 않는다).
 - 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않음
 - 화면 오른쪽 위(또는 푸터) `☁` 상태 칩을 누르면 토큰을 넣거나 지울 수 있습니다. 토큰은 어디에도 기록·전송되지 않고 이 브라우저 localStorage에만 저장됩니다.
 

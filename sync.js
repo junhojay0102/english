@@ -1,6 +1,9 @@
 /*! progress sync helper (sync.js) — study-lab · english(함보카) 공용
- *  - 공개 읽기: https://junhojay0102.github.io/study-lab/data/progress.json (gh-pages 브랜치 · 토큰 불필요 · cache: no-store)
- *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json (branch: gh-pages — Pages 공개 URL 과 같은 브랜치)
+ *  - 데이터 브랜치: sync-data — Pages 배포 브랜치(gh-pages)와 분리해 진행 데이터 커밋이 Pages 빌드를 취소/재시작하지 않는다
+ *  - 공개 읽기: GitHub Contents API GET /repos/junhojay0102/study-lab/contents/data/progress.json?ref=sync-data
+ *      (api.github.com — 학습지원.apk RESOURCE_HOSTS 허용 · raw.githubusercontent.com 은 차단이라 쓰지 않는다 · cache: no-store)
+ *      토큰 없으면 무인증(시간당 60회), 토큰 있으면 Authorization 헤더(시간당 5000회) · 토큰이 401/403 이면 무인증으로 폴백
+ *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json (branch: sync-data)
  *      토큰은 localStorage 'omr.v1.pat' (OMR 체크판과 같은 키 — 같은 오리진에서 한 번만 넣으면 세 앱 공통)
  *  - 병합 규칙(진행도 유실 없음):
  *      poca      : 카드 조각/여분 중복 최댓값 · special OR · awardedQuestions·history 합집합
@@ -213,7 +216,7 @@
     el.className = "psync-chip " + st;
     if (st === "error" && S.lastError) el.title = "동기화 오류: " + S.lastError + " — 눌러서 설정 확인";
     else if (!readToken()) el.title = "이 기기는 읽기 전용 · 눌러서 GitHub 토큰 넣기 (OMR·study-lab·english 공통)";
-    else el.title = "GitHub study-lab/data/progress.json 과 동기화";
+    else el.title = "GitHub study-lab(sync-data)/data/progress.json 과 동기화";
   }
   function updateModalInfo() {
     if (!S.modal) return;
@@ -283,16 +286,23 @@
   function friendlyError(e) {
     var st = e && e.status;
     if (st === 401) return "토큰이 유효하지 않아요 (401)";
-    if (st === 403) return "토큰 권한/요청 한도 오류 (403)";
+    if (st === 403) return readToken() ? "토큰 권한/요청 한도 오류 (403)" : "공개 읽기 요청 한도 초과 (403) — 잠시 후 다시 시도해요";
     if (st === 404) return "저장소 파일에 접근할 수 없어요 (404) — 토큰의 junhojay0102/study-lab 저장소 권한(Contents Read and write)을 확인해 주세요";
     return (e && e.message) || String(e);
   }
 
   /* ── GitHub Contents API ── */
+  function publicHeaders() {
+    return {
+      "Accept": "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28"
+    };
+  }
+  /* token 이 있으면 Authorization 헤더(5000회/시간), 없으면 무인증(60회/시간)으로 sync-data 브랜치의 파일을 조회한다 */
   async function apiGet(token) {
     var res = await fetch(CFG.apiUrl + "?ref=" + encodeURIComponent(CFG.branch) + "&t=" + Date.now(), {
       method: "GET",
-      headers: authHeaders(token),
+      headers: token ? authHeaders(token) : publicHeaders(),
       cache: "no-store"
     });
     if (res.status === 404) return null;   // 파일 없음(또는 저장소 접근 불가 — PUT 단계에서 판별)
@@ -300,7 +310,21 @@
     var json = await res.json();
     var doc = null;
     try { doc = JSON.parse(b64Decode(json.content)); } catch (e) { doc = null; }
+    if (!doc) throw httpError(502, "progress.json 응답을 해석하지 못했어요");
     return { sha: json.sha, doc: Core.normalizeDoc(doc) };
+  }
+  /* 공개 읽기 — 토큰이 있으면 인증으로 읽고, 401/403/404 면 토큰 없이 다시 읽는다(만료된 토큰이어도 읽기는 계속) */
+  async function readRemote() {
+    var token = readToken();
+    if (token) {
+      try {
+        var authed = await apiGet(token);
+        if (authed) return authed;
+      } catch (e) {
+        if (!(e && (e.status === 401 || e.status === 403))) throw e;
+      }
+    }
+    return await apiGet(null);
   }
   async function apiPut(token, doc, sha) {
     var body = {
@@ -324,27 +348,22 @@
     return { ok: true, sha: json && json.content ? json.content.sha : null };
   }
 
-  /* ── 공개 읽기 → 병합 ── */
+  /* ── 공개 읽기(sync-data) → 병합 ── */
   async function pull() {
     if (S.pulling || S.pushing) return;
     S.pulling = true;
     if (S.status === "readonly" || S.status === "synced") { /* keep */ }
     try {
-      var res = await fetch(CFG.rawUrl + "?t=" + Date.now(), { cache: "no-store" });
-      if (res.status === 404) {
-        setStatus(readToken() ? "synced" : "readonly");
-        return;
-      }
-      if (!res.ok) throw httpError(res.status, "progress.json " + res.status);
-      var remote = Core.normalizeDoc(await res.json());
+      var hit = await readRemote();                       // null = sync-data 에 아직 파일 없음(404)
+      var remote = hit ? hit.doc : Core.emptyDoc();
       var merged = Core.mergeDocs(readLocal(), remote, new Date().toISOString());
       applyMerged(merged);
       var needsPush = Core.stableStringify(Core.dataOfDoc(merged)) !== Core.stableStringify(Core.dataOfDoc(remote));
       if (!readToken()) { setStatus("readonly", ""); return; }
-      if (needsPush || S.dirty) { schedulePush(); }
+      if (needsPush || S.dirty) { schedulePush(); }        // 원격이 비어 있으면(이관 직후 404) 로컬 데이터로 채운다
       else setStatus("synced", "");
     } catch (e) {
-      S.lastError = e.message || String(e);
+      S.lastError = friendlyError(e);
       setStatus(readToken() ? "error" : "readonly");
     } finally { S.pulling = false; }
   }
@@ -523,7 +542,7 @@
       m.innerHTML =
         '<div class="psync-card" role="dialog" aria-modal="true" aria-label="진척도 동기화 설정">' +
           '<div class="psync-head"><b>☁ 진척도 동기화</b><button type="button" data-psync="close" aria-label="닫기">✕</button></div>' +
-          '<p class="psync-desc">포카 조각·공부 시간·국어/과학 학습·함보카 FSRS를 <b>study-lab</b> 저장소 <code>data/progress.json</code>에 합쳐요. GitHub 토큰을 한 번 넣으면 OMR·study-lab·english 세 앱이 함께 동기화돼요.</p>' +
+          '<p class="psync-desc">포카 조각·공부 시간·국어/과학 학습·함보카 FSRS를 <b>study-lab</b> 저장소 <code>sync-data</code> 브랜치 <code>data/progress.json</code>에 합쳐요. GitHub 토큰을 한 번 넣으면 OMR·study-lab·english 세 앱이 함께 동기화돼요.</p>' +
           '<div class="psync-state">토큰: <b id="psyncTokenState">없음</b> · 상태: <span id="psyncStatusLine">읽기 전용</span></div>' +
           '<label class="psync-label" for="psyncTokenInput">GitHub Personal Access Token</label>' +
           '<input id="psyncTokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…">' +
@@ -602,10 +621,9 @@
   var CFG = {
     owner: "junhojay0102",
     repo: "study-lab",
-    branch: "gh-pages",
+    branch: "sync-data",          /* 진행 데이터 전용 브랜치 — Pages 배포(gh-pages)에는 쓰지 않는다 */
     path: "data/progress.json",
-    rawUrl: "https://junhojay0102.github.io/study-lab/data/progress.json",
-    apiUrl: "https://api.github.com/repos/junhojay0102/study-lab/contents/data/progress.json",
+    apiUrl: "https://api.github.com/repos/junhojay0102/study-lab/contents/data/progress.json",  /* 읽기(GET ?ref=sync-data · 무인증 가능) · 쓰기(PUT branch=sync-data) 공용 — APK 허용 호스트 */
     repoApiUrl: "https://api.github.com/repos/junhojay0102/study-lab",
     patKey: "omr.v1.pat",
     metaKey: "study_progress_sync_meta_v1",
