@@ -22,7 +22,7 @@
 
 | 키 | 내용 |
 | --- | --- |
-| `omr_vocab_v1` | 함보카 앱 상태 `{v, examDate, examTime, selected[], cards{id:{state,S,D,reps,lapses,last,due}}, customSets[], poca:{streak}, pref, stats}` · `examTime`=`"HH:MM"` KST(빈 값·없음 = 미설정 → 00:00 으로 계산, 기존 기록 호환) |
+| `omr_vocab_v1` | 함보카 앱 상태 `{v, examDate, examTime, selected[], cards{id:{state,S,D,reps,lapses,last,due}}, customSets[], poca:{streak}, pref, stats, activeSession}` · `examTime`=`"HH:MM"` KST(빈 값·없음 = 미설정 → 00:00 으로 계산, 기존 기록 호환) · `activeSession`=`{updatedAt, data:null\|{mode,title,source,ids[],idx,correct,wrong,wrongIds[],total,...}}` ▶ 이어하기 진행 중 세션 스냅샷(완료/버리기는 `data:null` tombstone) |
 | `study_lab_poca_v1` | 포카 바인더 v2 (study-lab·함보카 공유) |
 | `study_lab_time_v1` | 공부 시간 트래킹 v1 (study-lab·함보카 공유) |
 | `omr.v1.pat` | GitHub PAT 토큰 (OMR·study-lab·english 세 앱 공통 — 한 번 넣으면 자동 동기화) |
@@ -35,7 +35,7 @@
 - 공부 시간 타이머 틱 분리(2026-12-20): `study_lab_time_v1` 에서 `total_seconds`·`bucket_seconds`·`last_active`·`updated_at` 만 바뀐 경우(공부 중 타이머 틱)는 배지를 `⏳ 저장 중` 으로 바꾸지 않고 1.5초 디바운스 타이머도 건드리지 않음 — 별도 `timeFlushMs = 45000`(45초) 주기 플래시 하나에 묶어 조용히 PUT(이미 도는 타이머는 리셋하지 않음). `reset_seq`·`spent_seq`(시청권 사용·저금통 리셋)나 다른 키 변경은 중요 변경으로 `⏳ 저장 중` → 1.5초 뒤 PUT. `pull()` 병합 차이가 타이머 틱뿐이어도 배지 유지(45초 플러시), `visibilitychange` hidden·`pagehide` 때 `dirty || timeDirty` 면 즉시 `pushNow()` 시도.
 - 요청 타임아웃·자동 재시도(2026-12-20): 모든 GitHub 요청(GET·PUT·토큰 확인)을 `fetchWithTimeout`(AbortController, `requestTimeoutMs = 15000`)으로 감싸 연결이 멈춰도 15초 뒤 `네트워크 응답 시간 초과 (15초) — 잠시 후 다시 시도해요` 로 끝낸다. `finally { S.pushing = false; }` 로 배지가 `⏳ 저장 중` 에 영구 고정되지 않고 `⚠️ 동기화 오류` 로 전환되며, 시간 초과·네트워크 오류(5xx/429 포함)면 5초 → 10초 간격 자동 재시도(`scheduleRetry`, 오류 배지 유지)로 회복 뒤 `☁ 동기화됨` 으로 복구한다.
 - 데이터 브랜치 `sync-data` 는 `study-lab` 저장소의 진행 데이터 전용 브랜치다(Pages 배포 `gh-pages` 와 분리 — sync 커밋이 Pages 빌드를 취소하지 않는다).
-- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않는다. `vocab.examDate`·`vocab.examTime` 은 `updatedAt` 최신 쪽 · 한쪽이 비어 있으면(미설정·구 기록) 있는 쪽을 유지한다(빈 값이 덮어쓰지 않음).
+- 병합: 포카 조각 합집합·최대값, 공부 시간 최대값 + 높은 `reset_seq` 우선, FSRS 카드는 `last`가 최신인 쪽 우선, 📖 별표(`listStars`)는 단어별 `{v:1|0, t}` 중 `t`가 최신인 쪽 우선(해제도 tombstone)이고 `vocab.resetAt`·`listStars.resetAt` 이하의 별표는 버림 — `resetProgress`(학습 기록 초기화) 후 다른 기기에서 별표가 부활하지 않는다. `vocab.examDate`·`vocab.examTime` 은 `updatedAt` 최신 쪽 · 한쪽이 비어 있으면(미설정·구 기록) 있는 쪽을 유지한다(빈 값이 덮어쓰지 않음). · `vocab.activeSession`(▶ 이어하기 세션 스냅샷)은 `updatedAt` LWW — 완료/버리기는 `data:null` + 더 새로운 `updatedAt` tombstone 으로 다른 기기의 옛 세션이 되살아나지 않으며, `vocab.resetAt` 이하의 세션은 버린다.
 - 화면 오른쪽 위(또는 푸터) `☁` 상태 칩을 누르면 토큰을 넣거나 지울 수 있습니다. 토큰은 어디에도 기록·전송되지 않고 이 브라우저 localStorage에만 저장됩니다.
 
 ## 테스트
@@ -44,6 +44,19 @@
 node qa/sync.test.js   # (study-lab 저장소) 병합 로직 단위 테스트 — 별표 listStars 병합·resetAt·examTime 포함
 python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기화 브라우저 QA
 ```
+
+### ▶️ 학습 세션 이어하기 저장·동기화 (`activeSession`) (2026-12-20)
+
+- 증상: 4지선다/플래시카드를 풀다가 `암기`·`계획` 탭을 잠깐 보고 돌아오거나 새로고침하면 1번부터 다시 시작. `goTab()` 이 탭 전환마다 `App.ui.session = null` 로 진행 위치를 버렸고 세션은 RAM 에만 있었다.
+- 저장(`vocab.js`): `App.state.activeSession = { updatedAt, data }` → `omr_vocab_v1` → `sync.js` `vocab.activeSession`.
+  - `data`= `{ v:1, mode:"flash"|"quiz"|"cloze"|"spell", title, source, ids[], idx, correct, wrong, wrongIds[], total }` (+ 답한 직후면 `answered·correctNow·picked·options[{text,correct}]·note`, 퀴즈 방향 `dir`, 빈칸 `clozeInput`, 힌트·입력값). 모의시험·깜빡이는 범위 외.
+  - 시작·채점·다음 문제·힌트/방향 전환마다 저장, `updatedAt` 은 기존값+1 이상으로 단조 증가. **탭 전환으로 지우지 않음**(일시정지).
+  - 완료(마지막 카드 → 결과 화면) · `× 버리기` · `학습 기록 초기화` 때만 `data:null` tombstone(+ 새 `updatedAt`).
+- 자동 이어하기 기본: 저장된 미완료 세션이 있으면 **`학습` 탭을 누르는 순간** 그 카드/점수(`4/80` · ✓/✗)로 바로 복귀(`learnMenu` 안 거침). `계획`(홈)과 `학습` 메뉴에는 `▶ 이어하기 — {제목} ({idx+1}/{total})` + `× 버리기` 카드/컴팩트 배너. 세션의 `×` 는 위치를 저장한 채 학습 메뉴로 나오며 토스트로 안내 — 실수로 닫아도 `▶ 이어하기` 로 계속.
+  - 채점 직후 피드백 화면에서 이탈해도 보기 순서·찍은 답·정답/오답 표시까지 복원하며 재채점하지 않는다.
+- 동기화(`sync.js` english·study-lab 동일): `defaultVocab`·`normalizeVocab`·`localIsEmpty`·`normalizeActiveSession`·`mergeActiveSession` LWW(최신 `updatedAt`, 동률이면 data 우선→결정적)·tombstone·`resetAt` 이하 제거. `K.vocab` 안이라 `pollOnce` 가 그대로 감시(중요 변경 → `⏳ 저장 중` → 1.5초 디바운스 PUT).
+- 캐시 버스터 `vocab.js?v=20261220-resume` · `vocab.css?v=20261220-resume` · `sync.js?v=20261220-resume` (study-lab `index.html` `sync.js?v=20261220-resume`).
+- 검증: `qa/sync.test.js` 35/35 PASS(activeSession 6개 추가) · 로컬 360×800 Playwright 44/44 PASS · 라이브 44/44 PASS — 3문제 후 `4/80` → `암기` → `학습` 탭 자동 복귀(같은 단어·✓/✗) · 홈 배너 · 새로고침 유지 · `PUT data/progress.json` payload `vocab.activeSession` · 피드백 복원·재채점 0 · 40문제 완료 tombstone · 버리기 tombstone · 다른 기기 pull 배너/tombstone(좀비 0) · 다크·학습지원 앱 UA · 콘솔 오류 0 · 가로 넘침 0. 스크린샷 `downloads/hamboka-resume-qa/`.
 
 ### ⏰ 함보카 시험 시간(`examTime`) + 상단 세그먼트 내비(B+안) (2026-12-20)
 

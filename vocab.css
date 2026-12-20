@@ -617,3 +617,38 @@ button.lv-tap { cursor: pointer; }
   border-bottom: 1px dashed var(--line); padding-bottom: 1px; letter-spacing: 0;
 }
 .lv-word.lv-hidden { font-size: 12.5px; }
+
+/* ── ▶ 이어하기 — 계획(home)·학습 메뉴의 진행 중 세션 배너/카드 ──
+ *  · 탭을 바꿔도(App.ui.session=null) 스냅샷은 남아 있고, 학습 탭을 누르면 자동 복귀한다.
+ *  · [× 버리기]만 data:null tombstone 으로 스냅샷을 비운다. */
+.resume-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 8px;
+  border-color: var(--acc-line); background: linear-gradient(180deg, var(--acc-soft), var(--paper) 78%);
+  padding: 11px 12px 10px;
+}
+.resume-card.compact { padding: 9px 11px 9px; margin-bottom: 10px; }
+.resume-main {
+  grid-column: 1; display: flex; align-items: center; gap: 10px; min-width: 0;
+  border: 0; background: transparent; color: var(--ink); text-align: left; padding: 0;
+  cursor: pointer; font-family: inherit; -webkit-tap-highlight-color: transparent;
+}
+.resume-main:active { transform: scale(0.99); }
+.resume-main .ri {
+  flex: 0 0 auto; width: 34px; height: 34px; border-radius: 50%;
+  background: var(--acc); color: #fff; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 14px; line-height: 1; box-shadow: var(--shadow-tap);
+}
+.resume-main .rb { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.resume-main .rb b { font-size: 13.5px; font-weight: 900; letter-spacing: -0.02em; line-height: 1.35; overflow-wrap: anywhere; }
+.resume-main .rb small { font-size: 10.5px; font-weight: 700; color: var(--muted); line-height: 1.4; }
+.resume-drop {
+  grid-column: 2; grid-row: 1; align-self: center;
+  border: 1.5px solid var(--line); background: var(--paper); color: var(--muted);
+  border-radius: 999px; font-size: 10.5px; font-weight: 800; padding: 5px 9px;
+  cursor: pointer; white-space: nowrap; font-family: inherit;
+}
+.resume-drop:active { transform: scale(0.97); }
+.resume-bar { grid-column: 1 / -1; display: block; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.resume-bar i { display: block; height: 100%; border-radius: 999px; background: var(--acc); transition: width 0.25s ease; }
+.resume-card.compact .resume-main .ri { width: 30px; height: 30px; font-size: 12px; }
+.resume-card.compact .resume-main .rb b { font-size: 13px; }

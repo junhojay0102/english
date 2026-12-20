@@ -14,6 +14,8 @@
  *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
  *      stars     : 📖 암기 리스트 별표(hamboka.list.stars) 단어별 {v:1|0, t:ms} 최신 우선 (해제는 tombstone)
  *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
+ *      vocab.activeSession : ▶ 이어하기 진행 중인 학습 세션 스냅샷 — updatedAt LWW · 완료/버리기는 data:null tombstone(updatedAt)
+ *                  resetAt 이하의 세션은 되살리지 않는다 · 카드 FSRS·별표와 분리된 필드
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
  *      · K.time 의 공부 시간 틱(total_seconds·bucket_seconds·last_active·updated_at)만 바뀐 경우는
  *        배지(⏳ 저장 중)를 띄우지 않고 45초 주기 플래시(timeFlushMs)로 묶어 조용히 올린다
@@ -124,7 +126,7 @@
     if (k === K.vocab) {
       var v = Core.normalizeVocab(val);
       return !Object.keys(v.cards).length && !v.selected.length && !v.customSets.length && !v.examDate && !v.examTime &&
-        !v.poca.streak && !v.stats.answered && !v.stats.correct && !v.resetAt;
+        !v.poca.streak && !v.stats.answered && !v.stats.correct && !(v.activeSession && v.activeSession.data) && !v.resetAt;
     }
     if (k === K.reward) {
       return !Core.normalizeReward(val);
@@ -1087,7 +1089,9 @@
       customSets: [],
       poca: { streak: 0 },
       pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
-      stats: { answered: 0, correct: 0 }
+      stats: { answered: 0, correct: 0 },
+      /* ▶ 이어하기 — { updatedAt:ms, data:null|진행중 세션 } · data:null + updatedAt = 완료/버리기 tombstone */
+      activeSession: { updatedAt: 0, data: null }
     };
   }
   function normalizeVocab(raw) {
@@ -1108,7 +1112,66 @@
       d.stats.answered = Math.max(0, Math.floor(num(raw.stats.answered)));
       d.stats.correct = Math.max(0, Math.floor(num(raw.stats.correct)));
     }
+    d.activeSession = normalizeActiveSession(raw.activeSession);
     return d;
+  }
+  /* ── ▶ 이어하기 : 진행 중인 학습 세션 스냅샷 (vocab.activeSession) ──
+   *  · { updatedAt:ms, data:null | { v:1, mode:"flash"|"quiz"|"cloze"|"spell", title, source, ids[], idx, correct, wrong, wrongIds[], total, ... } }
+   *  · 병합: updatedAt 이 큰 쪽(LWW) · 같으면 data 가 있는 쪽 → stableStringify 큰 쪽(결정적)
+   *  · 완료·버리기는 data:null + 더 새로운 updatedAt tombstone — 다른 기기의 옛 세션이 되살아나지 않는다
+   *  · vocab.resetAt(학습 기록 초기화) 이하(updatedAt <= resetAt)의 세션은 버린다 */
+  function normalizeActiveSession(raw) {
+    var out = { updatedAt: 0, data: null };
+    if (!isObj(raw)) return out;
+    out.updatedAt = Math.max(0, Math.floor(num(raw.updatedAt)));
+    var d = raw.data;
+    if (!isObj(d)) return out;
+    var mode = str(d.mode);
+    if (["flash", "quiz", "cloze", "spell"].indexOf(mode) < 0) return out;
+    if (!Array.isArray(d.ids)) return out;
+    var ids = d.ids.slice(0, 3000).filter(function (x) { return typeof x === "string" && x; });
+    if (!ids.length) return out;
+    var idx = Math.floor(num(d.idx));
+    if (!(idx >= 0 && idx < ids.length)) return out;
+    var data = {
+      v: 1, mode: mode,
+      title: str(d.title).slice(0, 100) || "학습",
+      source: str(d.source || "all").slice(0, 24),
+      ids: ids, idx: idx,
+      correct: Math.max(0, Math.floor(num(d.correct))),
+      wrong: Math.max(0, Math.floor(num(d.wrong))),
+      wrongIds: Array.isArray(d.wrongIds) ? d.wrongIds.slice(0, 3000).filter(function (x) { return typeof x === "string" && x; }) : [],
+      total: Math.max(0, Math.floor(num(d.total)))
+    };
+    if (data.total < data.correct + data.wrong) data.total = data.correct + data.wrong;
+    if (mode === "quiz") data.dir = d.dir === "ko2en" ? "ko2en" : "en2ko";
+    if (mode === "cloze") data.clozeInput = d.clozeInput === "type" ? "type" : "mc";
+    if (d.hint) data.hint = true;
+    if (d.firstHint) data.firstHint = true;
+    if (d.input) data.input = str(d.input).slice(0, 160);
+    if (d.answered) {
+      data.answered = true; data.correctNow = !!d.correctNow;
+      var pk = Math.floor(num(d.picked));
+      if (isFinite(pk) && pk >= 0) data.picked = pk;
+      if (Array.isArray(d.options) && d.options.length && (mode === "quiz" || (mode === "cloze" && data.clozeInput !== "type"))) {
+        var opts = d.options.slice(0, 6).filter(isObj).map(function (o) {
+          return { text: str(o.text).slice(0, 160), correct: !!o.correct };
+        });
+        if (opts.length) data.options = opts;
+      }
+      if (d.note) data.note = str(d.note).slice(0, 160);
+    }
+    out.data = data;
+    return out;
+  }
+  function mergeActiveSession(a, b) {
+    var A = normalizeActiveSession(a), B = normalizeActiveSession(b);
+    if (B.updatedAt > A.updatedAt) return B;
+    if (A.updatedAt > B.updatedAt) return A;
+    if (A.data && !B.data) return A;
+    if (B.data && !A.data) return B;
+    if (!A.data && !B.data) return { updatedAt: A.updatedAt, data: null };
+    return stableStringify(A.data) >= stableStringify(B.data) ? A : B;
   }
   function vocabForStorage(v) { return normalizeVocab(v); }
   function mergeCardEntries(a, b) {
@@ -1172,6 +1235,12 @@
       };
     }
     out.pref = Object.assign({}, A.pref, B.pref, preferB ? B.pref : A.pref);
+    /* ▶ 이어하기(activeSession): updatedAt LWW · data:null tombstone 이 옛 세션을 되살리지 않는다 */
+    var asMerged = (aStale || bStale)
+      ? normalizeActiveSession((preferB ? B : A).activeSession)
+      : mergeActiveSession(A.activeSession, B.activeSession);
+    if (floor > 0 && !(asMerged.updatedAt > floor)) asMerged = { updatedAt: floor, data: null };
+    out.activeSession = asMerged;
     return out;
   }
 
@@ -1330,6 +1399,7 @@
     normalizeSci: normalizeSci, normalizeKor: normalizeKor,
     mergeSci: mergeSci, mergeKor: mergeKor, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
     defaultVocab: defaultVocab, normalizeVocab: normalizeVocab, vocabForStorage: vocabForStorage,
+    normalizeActiveSession: normalizeActiveSession, mergeActiveSession: mergeActiveSession,
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
     normalizeStars: normalizeStars, mergeStars: mergeStars, starsActiveIds: starsActiveIds, starsForStorage: starsForStorage,
     normalizeReward: normalizeReward, mergeReward: mergeReward,

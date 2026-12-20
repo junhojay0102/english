@@ -964,6 +964,8 @@
       poca: { streak: 0 },
       pref: { quizDir: "en2ko", clozeInput: "mc", caseInsensitive: true, typo: false, flashShowEx: false },
       stats: { answered: 0, correct: 0 },
+      /* 진행 중인 학습 세션 스냅샷 — { updatedAt, data } · 완료/버리기는 data:null tombstone(updatedAt) */
+      activeSession: { updatedAt: 0, data: null },
       resetAt: 0, updatedAt: 0
     };
   }
@@ -981,12 +983,178 @@
     def.poca = { streak: clamp(streak, 0, Poca.PIECE_EVERY - 1) };
     if (raw.pref && typeof raw.pref === "object") Object.assign(def.pref, raw.pref);
     if (raw.stats && typeof raw.stats === "object") Object.assign(def.stats, raw.stats);
+    def.activeSession = normalizeActiveSession(raw.activeSession);
     def.resetAt = Math.max(0, Math.floor(Number(raw.resetAt) || 0));
     def.updatedAt = Math.max(0, Math.floor(Number(raw.updatedAt) || 0));
     return def;
   }
   function saveState() {
     try { localStorage.setItem(APP_KEY, JSON.stringify(App.state)); } catch (e) { /* 저장소 차단 */ }
+  }
+
+  /* ── ▶ 이어하기 — 진행 중인 학습 세션 스냅샷 (omr_vocab_v1.activeSession → sync.js vocab.activeSession) ──
+   *  · { updatedAt:ms, data:null|{ v:1, mode, title, source, ids, idx, correct, wrong, wrongIds, total, ... } }
+   *  · 모드: flash·quiz·cloze·spell (깜빡이·모의시험은 App.ui.blinker / App.ui.exam — 기존처럼 저장 안 함)
+   *  · 탭 전환(goTab)으로 지우지 않는다 — 세션 완료(마지막 카드 → 결과) 또는 [버리기] 때만
+   *    data:null tombstone + 더 새로운 updatedAt 으로 비운다 (다른 기기에서 옛 세션이 되살아나지 않게)
+   *  · 모든 변경(시작·채점·다음·종료)은 updatedAt 을 기존값+1 이상으로 단조 증가시켜 LWW 충돌을 없앤다. */
+  const SESSION_MODES = ["flash", "quiz", "cloze", "spell"];
+  function normalizeActiveSession(raw) {
+    const out = { updatedAt: 0, data: null };
+    if (!raw || typeof raw !== "object") return out;
+    out.updatedAt = Math.max(0, Math.floor(Number(raw.updatedAt) || 0));
+    const d = raw.data;
+    if (!d || typeof d !== "object") return out;
+    const mode = String(d.mode || "");
+    if (SESSION_MODES.indexOf(mode) < 0) return out;
+    if (!Array.isArray(d.ids)) return out;
+    const ids = d.ids.slice(0, 3000).filter(function (x) { return typeof x === "string" && x; });
+    if (!ids.length) return out;
+    const idx = Math.floor(Number(d.idx));
+    if (!isFinite(idx) || idx < 0 || idx >= ids.length) return out;
+    const data = {
+      v: 1, mode: mode,
+      title: String(d.title == null ? "" : d.title).slice(0, 100) || (MODE_NAMES[mode] || "학습"),
+      source: String(d.source == null ? "all" : d.source).slice(0, 24),
+      ids: ids, idx: idx,
+      correct: Math.max(0, Math.floor(Number(d.correct) || 0)),
+      wrong: Math.max(0, Math.floor(Number(d.wrong) || 0)),
+      wrongIds: Array.isArray(d.wrongIds) ? d.wrongIds.slice(0, 3000).filter(function (x) { return typeof x === "string" && x; }) : [],
+      total: Math.max(0, Math.floor(Number(d.total) || 0))
+    };
+    if (data.total < data.correct + data.wrong) data.total = data.correct + data.wrong;
+    if (mode === "quiz") data.dir = d.dir === "ko2en" ? "ko2en" : "en2ko";
+    if (mode === "cloze") data.clozeInput = d.clozeInput === "type" ? "type" : "mc";
+    if (d.hint) data.hint = true;
+    if (d.firstHint) data.firstHint = true;
+    if (d.input) data.input = String(d.input).slice(0, 160);
+    if (d.answered) {
+      data.answered = true; data.correctNow = !!d.correctNow;
+      const pk = Math.floor(Number(d.picked));
+      if (isFinite(pk) && pk >= 0) data.picked = pk;
+      if (Array.isArray(d.options) && d.options.length && (mode === "quiz" || (mode === "cloze" && data.clozeInput !== "type"))) {
+        const opts = d.options.slice(0, 6).filter(function (o) { return o && typeof o === "object"; }).map(function (o) {
+          return { text: String(o.text == null ? "" : o.text).slice(0, 160), correct: !!o.correct };
+        });
+        if (opts.length) data.options = opts;
+      }
+      if (d.note) data.note = String(d.note).slice(0, 160);
+    }
+    out.data = data;
+    return out;
+  }
+  /* App.state.activeSession.data (검증된 스냅샷) — 없으면 null */
+  function savedSessionData() {
+    if (!App.state) return null;
+    return normalizeActiveSession(App.state.activeSession).data;
+  }
+  /* 지금 복원 가능한(미완료 · 카드 데이터 로드됨 · 모든 id 존재) 스냅샷 — 없으면 null */
+  function resumableSession() {
+    const d = savedSessionData();
+    if (!d) return null;
+    if (!App.allCards || !App.allCards.length) return null; /* 카드 데이터 로드 전 */
+    for (let i = 0; i < d.ids.length; i++) if (!App.cardMap[d.ids[i]]) return null;
+    return d;
+  }
+  /* 현재 App.ui.session → 저장용 스냅샷(작게) */
+  function sessionSnapshotOf(s) {
+    if (!s || s.finished) return null;
+    const ids = Array.isArray(s.queue) ? s.queue.slice() : [];
+    if (!ids.length || !(s.idx >= 0 && s.idx < ids.length)) return null;
+    const snap = {
+      v: 1, mode: s.mode, title: String(s.title || ""), source: String(s.source || "all"),
+      ids: ids, idx: s.idx, correct: s.correctCount || 0, wrong: s.wrongCount || 0,
+      wrongIds: Array.isArray(s.wrongIds) ? s.wrongIds.slice() : [],
+      total: Array.isArray(s.record) ? s.record.length : 0
+    };
+    if (s.showHint) snap.hint = true;
+    if (s.firstHint) snap.firstHint = true;
+    if (s.answerInput) snap.input = String(s.answerInput).slice(0, 120);
+    if (s.mode === "quiz") snap.dir = (s.prompt && s.prompt.dir) || (App.state.pref.quizDir === "ko2en" ? "ko2en" : "en2ko");
+    else if (s.mode === "cloze") snap.clozeInput = s.clozeInput === "type" ? "type" : "mc";
+    if (s.answered) {
+      snap.answered = true; snap.correctNow = !!s.correct;
+      if (s.picked != null) snap.picked = s.picked;
+      if (s.options && (s.mode === "quiz" || (s.mode === "cloze" && s.clozeInput !== "type"))) {
+        snap.options = s.options.map(function (o) { return { text: String(o.text || ""), correct: !!o.correct }; });
+      }
+      if (s.typedNote) snap.note = String(s.typedNote);
+    }
+    return normalizeActiveSession({ updatedAt: 1, data: snap }).data;
+  }
+  function setActiveSessionData(snap) {
+    if (!App.state) return;
+    const prev = Math.max(0, Math.floor(Number(App.state.activeSession && App.state.activeSession.updatedAt) || 0));
+    const at = Math.max(Date.now(), prev + 1); /* 단조 증가 — 같은 ms 충돌로 tombstone 이 지거나 옛 세션이 되살아나지 않게 */
+    App.state.activeSession = { updatedAt: at, data: snap ? normalizeActiveSession({ updatedAt: 1, data: snap }).data : null };
+    saveState();
+  }
+  /* 세션 진행 상태를 저장 — 스냅샷이 유효할 때만 갱신 */
+  function saveActiveSessionFromUi(s) {
+    const snap = sessionSnapshotOf(s);
+    if (snap) setActiveSessionData(snap);
+    return !!snap;
+  }
+  /* 세션 완료·버리기·초기화 — data:null tombstone */
+  function clearActiveSession() { setActiveSessionData(null); }
+  function restoreSession(d) {
+    if (!d) return false;
+    stopBlinker(); stopExamTimer();
+    const s = makeSession(d.mode, d.ids.slice(), { title: d.title, source: d.source });
+    s.idx = d.idx;
+    s.correctCount = d.correct; s.wrongCount = d.wrong;
+    s.wrongIds = d.wrongIds.slice();
+    s.record = [];
+    for (let i = 0; i < d.total; i++) s.record.push({ cardId: "", correct: false });
+    if (d.mode === "cloze") s.clozeInput = d.clozeInput === "type" ? "type" : "mc";
+    buildQuestion(s);
+    if (d.mode === "quiz") {
+      s.prompt = { dir: d.dir === "ko2en" ? "ko2en" : "en2ko" };
+      if (d.answered && d.options && d.options.length) s.options = d.options.map(function (o) { return { text: o.text, correct: !!o.correct }; });
+    } else if (d.mode === "cloze" && d.clozeInput !== "type") {
+      if (d.answered && d.options && d.options.length) s.options = d.options.map(function (o) { return { text: o.text, correct: !!o.correct }; });
+    }
+    if (d.input) s.answerInput = d.input;
+    if (d.hint) s.showHint = true;
+    if (d.firstHint) s.firstHint = true;
+    if (d.answered) {
+      s.answered = true; s.correct = !!d.correctNow;
+      s.picked = (d.picked == null ? null : d.picked);
+      s.typedNote = d.note || "";
+    }
+    App.ui.session = s; App.ui.exam = null;
+    App.ui.view = "session"; App.ui.tab = "learn";
+    render();
+    try { window.scrollTo(0, 0); } catch (e) { /* */ }
+    return true;
+  }
+  function resumeSession() {
+    const d = resumableSession();
+    if (!d) { toast("이어서 할 학습이 없어요."); render(); return; }
+    restoreSession(d);
+  }
+  function discardSession() {
+    const had = !!savedSessionData();
+    clearActiveSession();
+    if (App.ui.view === "session") { App.ui.session = null; App.ui.view = "learnMenu"; App.ui.tab = "learn"; }
+    render();
+    if (had) toast("이어하기를 버렸어요 · 지금까지 푼 FSRS 기록은 남아 있어요");
+  }
+  /* ▶ 이어하기 카드/배너 — 계획(home) · 학습 메뉴에서 표시 */
+  function resumeBannerHTML(d, compact) {
+    if (!d) return "";
+    const total = d.ids.length, cur = Math.min(d.idx + 1, total);
+    const pct = total ? Math.round(d.idx / total * 100) : 0;
+    const modeLabel = MODE_NAMES[d.mode] || d.mode;
+    return '<section class="card resume-card' + (compact ? ' compact' : '') + '" aria-label="이어하기">' +
+      '<button type="button" class="resume-main" data-act="resumeSession" aria-label="이어하기 — ' + esc(d.title) + ' (' + cur + '/' + total + ')">' +
+        '<span class="ri" aria-hidden="true">▶</span>' +
+        '<span class="rb"><b>이어하기 — ' + esc(d.title) + ' (' + cur + '/' + total + ')</b>' +
+        '<small>' + esc(modeLabel) + ' · ✓ ' + d.correct + ' ✗ ' + d.wrong + ' · 누르면 바로 이어서 풀어요</small></span>' +
+      '</button>' +
+      '<span class="resume-bar" aria-hidden="true"><i style="width:' + pct + '%"></i></span>' +
+      '<button type="button" class="resume-drop" data-act="discardSession" aria-label="이어하기 버리기">× 버리기</button>' +
+    '</section>';
   }
 
   /* ── 📖 비퀴즈 암기 리스트 별표 저장소 (hamboka.list.stars) ──
@@ -1362,14 +1530,16 @@
     App.ui.session = s; App.ui.exam = null;
     App.ui.view = "session"; App.ui.tab = "learn";
     buildQuestion(s);
+    saveActiveSessionFromUi(s); /* ▶ 이어하기 스냅샷 — 시작 위치(1/N)부터 저장 */
     render();
     window.scrollTo(0, 0);
   }
   function sessionNext() {
     const s = App.ui.session; if (!s) return;
     s.idx++;
-    if (s.idx >= s.queue.length) { s.finished = true; render(); window.scrollTo(0, 0); return; }
+    if (s.idx >= s.queue.length) { s.finished = true; clearActiveSession(); render(); window.scrollTo(0, 0); return; } /* 완료 → tombstone */
     buildQuestion(s);
+    saveActiveSessionFromUi(s);
     render();
     window.scrollTo(0, 0);
   }
@@ -1381,6 +1551,7 @@
     s.record.push({ cardId: card.id, correct: correct });
     gradeCard(card, correct ? 3 : 1);
     noteAnswer(correct);
+    saveActiveSessionFromUi(s); /* 채점 결과 화면(정답·오답·보기 순서)까지 그대로 복원할 수 있게 저장 */
     render();
   }
   function pickOption(i) {
@@ -1419,8 +1590,9 @@
     if (pv.clamped) dueTxt = "시험 전 (원래 " + fmtInterval(pv.naturalDays) + ")";
     else dueTxt = fmtInterval(pv.days) + " 후";
     s.idx++;
-    if (s.idx >= s.queue.length) { s.finished = true; render(); window.scrollTo(0, 0); return; }
+    if (s.idx >= s.queue.length) { s.finished = true; clearActiveSession(); render(); window.scrollTo(0, 0); return; } /* 완료 → tombstone */
     s.revealed = false;
+    saveActiveSessionFromUi(s);
     render();
     toast(card.word + " · 다음 복습 " + dueTxt);
   }
@@ -1908,7 +2080,7 @@
 
     const selBadgeCls = (sel.length >= 2 && sel.length <= 3) ? "" : "amber";
 
-    return '' +
+    return resumeBannerHTML(resumableSession(), true) +
       '<section class="card exam-card">' +
         '<div class="card-head"><h2>📅 시험일</h2><span class="dday ' + ddayCls + (ddayTime ? ' has-time' : '') + '">' + ddayText + (ddayTime ? ' · ' + ddayTime : '') + '</span></div>' +
         '<div class="exam-row">' +
@@ -2094,9 +2266,10 @@
   }
 
   function viewLearnMenu() {
+    const resumeHTML = resumeBannerHTML(resumableSession(), false);
     const sel = selectedSets();
     const cards = selectedCards();
-    if (!cards.length) return noSelectionHTML();
+    if (!cards.length) return resumeHTML + noSelectionHTML();
     const now = Date.now();
     const recs = cards.map(recOf);
     const plan = Plan.computePlan(recs, App.state.examDate, now, App.state.examTime);
@@ -2104,7 +2277,7 @@
     const startCopy = planStartCopy(plan, q);
     const clozeCount = cards.filter(function (c) { return !!c.example; }).length;
 
-    return '' +
+    return resumeHTML +
       '<section class="card">' +
         '<div class="card-head"><h2>🎯 학습 모드 6종</h2><span class="badge">' + sel.length + '세트 · ' + cards.length + '단어</span></div>' +
         '<p class="small muted" style="margin:0 0 10px">선택한 DAY 묶음 기준으로 시작해요. 퀴즈 정답은 포카 조각(20개당 1개)과 FSRS에 반영돼요.</p>' +
@@ -2641,14 +2814,26 @@
     App.ui.tab = tab;
     if (tab === "home") { App.ui.view = "home"; App.ui.session = null; App.ui.exam = null; }
     else if (tab === "list") { App.ui.view = "list"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
-    else if (tab === "learn") { App.ui.view = "learnMenu"; App.ui.session = null; App.ui.exam = null; App.ui.blinker = null; }
+    else if (tab === "learn") {
+      App.ui.exam = null; App.ui.blinker = null;
+      /* ▶ 이어하기가 기본 — 저장된 미완료 세션이 있으면 학습 탭을 누르는 순간 그 카드/점수로 바로 복귀한다.
+       * 세션 스냅샷은 탭 전환으로 지우지 않는다(일시정지). */
+      const saved = resumableSession();
+      App.ui.session = null;
+      if (saved) { restoreSession(saved); revealNav(); return; }
+      App.ui.view = "learnMenu";
+    }
     else { App.ui.view = "examSetup"; App.ui.exam = null; App.ui.session = null; App.ui.blinker = null; }
     render();
     revealNav(); /* 탭 전환 때는 항상 맨 위 세그먼트 바를 보이게 초기화 */
   }
   function exitSession() {
+    /* × — 진행 위치는 그대로 저장해 두고 학습 메뉴로 나온다. 메뉴의 ▶ 이어하기 로 계속하거나 [× 버리기]로 버린다. */
+    const s = App.ui.session;
+    const saved = s && !s.finished ? saveActiveSessionFromUi(s) : false;
     App.ui.session = null; App.ui.view = "learnMenu"; App.ui.tab = "learn";
     render();
+    if (saved) toast("진행 위치 저장됨 · ▶ 이어하기로 계속하거나 × 버리기로 버려요");
   }
   function exitExam() {
     stopExamTimer();
@@ -2689,6 +2874,7 @@
     // 무덤(tombstone)을 저장한다 — removeItem 하면 sync.js 가 원격의 옛 카드를 '이 기기에 없는 카드'로 보고 되살림
     App.state.resetAt = now;
     App.state.updatedAt = now;
+    App.state.activeSession = { updatedAt: now, data: null }; // 진행 중 세션도 resetAt tombstone 으로 비움
     saveState();
     ListStore.reset(now); // 별표도 resetAt tombstone 으로 비워 다른 기기에서 부활하지 않게
     App.ui.session = null; App.ui.exam = null; App.ui.blinker = null;
@@ -2752,6 +2938,8 @@
         startMode("quiz"); return;
       }
       case "exitSession": exitSession(); return;
+      case "resumeSession": resumeSession(); return;
+      case "discardSession": discardSession(); return;
       case "flipCard": {
         const s = App.ui.session;
         if (s && s.mode === "flash") { s.revealed = !s.revealed; render(); }
@@ -2759,11 +2947,11 @@
       }
       case "toggleFlashEx": App.state.pref.flashShowEx = !App.state.pref.flashShowEx; saveState(); render(); return;
       case "grade": flashGrade(Number(ds.g) || 3); return;
-      case "toggleHint": { const s = App.ui.session; if (s) { s.showHint = !s.showHint; render(); } return; }
+      case "toggleHint": { const s = App.ui.session; if (s) { s.showHint = !s.showHint; saveActiveSessionFromUi(s); render(); } return; }
       case "toggleDir": {
         const s = App.ui.session; if (s && s.mode === "quiz" && !s.answered) {
           App.state.pref.quizDir = (App.state.pref.quizDir === "ko2en") ? "en2ko" : "ko2en";
-          saveState(); buildQuestion(s); render();
+          saveState(); buildQuestion(s); saveActiveSessionFromUi(s); render();
         }
         return;
       }
@@ -2773,12 +2961,12 @@
         const s = App.ui.session; if (s && s.mode === "cloze") {
           s.clozeInput = ds.mode === "type" ? "type" : "mc";
           App.state.pref.clozeInput = s.clozeInput; saveState();
-          buildQuestion(s); render();
+          buildQuestion(s); saveActiveSessionFromUi(s); render();
         }
         return;
       }
       case "spellSubmit": submitTyped(); return;
-      case "spellFirst": { const s = App.ui.session; if (s) { s.firstHint = true; render(); } return; }
+      case "spellFirst": { const s = App.ui.session; if (s) { s.firstHint = true; saveActiveSessionFromUi(s); render(); } return; }
       case "speakWord": { const s = App.ui.session; const c = currentCard(s); if (c) speak(c.word, "en-US", 0.9); return; }
       case "togglePref": togglePref(ds.pref); return;
       case "retryWrong": {
