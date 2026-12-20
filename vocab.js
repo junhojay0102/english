@@ -185,11 +185,22 @@
       if (!examStart) return rNow(card, Date.now());
       return FSRS.retrievability(Math.max(0, (examStart - card.last) / DAY), card.S);
     }
+    /* 목표 기준 기억률 — 시험일이 미래(examStart)면 시험일 00:00 예측 R(exam), 없으면(시험일 없음·D-Day) 지금 R(now).
+     * '95%+ 완전암기' · DAY 평균 · D-1 약점 · D-Day 스캔 · D-1 배너 · 오늘 플랜 큐가 전부 이 하나의 기준을 쓴다. */
+    function targetR(card, now, examStart) {
+      if (!card || !card.reps || !(card.S > 0)) return 0;
+      return examStart ? rExam(card, examStart) : rNow(card, now);
+    }
+    /* 완전암기 = 복습 대기 아님(due > now) 이고 목표 기준 기억률 ≥ 95% — status()의 "mastered" 와 정확히 같은 조건
+     * (복습 대기 카드는 기억률이 95% 위여도 '완전암기'로 세지 않는다·리스트 '미암기' 필터와도 같은 기준) */
+    function isMastered(card, now, examStart) {
+      return !!(card && card.reps) && card.due > now && targetR(card, now, examStart) >= FSRS.TARGET;
+    }
+    function isWeak(card, now, examStart) { return !isMastered(card, now, examStart); }
     function status(card, now, examStart) {
       if (!card || !card.reps) return "new";
       if (card.due <= now) return "due";
-      const mastered = examStart ? (rExam(card, examStart) >= FSRS.TARGET) : (rNow(card, now) >= FSRS.TARGET);
-      return mastered ? "mastered" : "learning";
+      return isMastered(card, now, examStart) ? "mastered" : "learning";
     }
     const STATUS_LABEL = { new: "미학습", learning: "학습중", due: "복습예정", mastered: "95%+ 완전암기" };
 
@@ -198,22 +209,25 @@
       const todayStart = startOfDay(now);
       const examStart = parseDateStr(examDateStr);
       const daysLeft = examStart == null ? null : Math.round((examStart - todayStart) / DAY);
-      const examRef = (daysLeft != null && daysLeft >= 0) ? examStart : null;
+      /* 시험일 예측 기준은 시험일이 오늘 이후(daysLeft ≥ 1)일 때만 — D-Day(daysLeft 0)는 시험 당일이므로 지금 기준(R(now)) */
+      const examRef = (daysLeft != null && daysLeft > 0) ? examStart : null;
 
-      let learned = 0, mastered = 0, sumR = 0;
+      let learned = 0, mastered = 0, sumR = 0, sumTarget = 0;
       const dueNow = [], unseen = [], weakLearned = [];
       list.forEach(function (c) {
         const st = status(c, now, examRef);
-        const r = rNow(c, now);
-        sumR += r;
+        sumR += rNow(c, now);
+        sumTarget += targetR(c, now, examRef);
         if (c && c.reps) learned++;
-        if (st === "mastered") mastered++;
+        if (isMastered(c, now, examRef)) mastered++;
         if (st === "due") dueNow.push(c);
         if (st === "new") unseen.push(c);
         else if (st !== "mastered") weakLearned.push(c);
       });
       const total = list.length;
-      const avgRetention = total ? sumR / total : 0;
+      const avgRetention = total ? sumR / total : 0;            // 지금 기억률 R(now) 평균 (참고)
+      const avgTargetRetention = total ? sumTarget / total : 0; // 목표 기준(시험일 예측 또는 지금) 기억률 평균
+      const weakTarget = total - mastered;                      // 목표 기준 95% 미만(미학습 포함) — mastered 와 합이 total
 
       let focus = "none";
       if (!total) focus = "empty";
@@ -234,9 +248,9 @@
         newToday = unseen.length ? Math.min(unseen.length, 20) : 0;
       } // past · empty → 0
 
-      // 지금 기준 95% 미만(미학습 포함) = 즉시 취약 수
+      // 지금 기준 95% 미만·복습 대기(미학습 포함) = 즉시 취약 수 (D-Day·참고용)
       let weakNow = 0;
-      list.forEach(function (c) { if (!c || !c.reps || rNow(c, now) < FSRS.TARGET) weakNow++; });
+      list.forEach(function (c) { if (!isMastered(c, now, null)) weakNow++; });
 
       // ── 루틴 시뮬레이션(오늘부터 D-1까지, 매일 Good 가정) ──
       const timeline = [];
@@ -307,12 +321,12 @@
       } else if (focus === "past") {
         push("warn", "⏰", "시험일이 지났어요. 새 시험일을 입력해 주세요.");
       } else if (focus === "dday") {
-        if (weakNow === 0) push("ok", "🎉", "모든 단어가 95%+ 완전암기예요. 시험 잘 보세요!");
-        else push("warn", "🔥", "시험 당일! 95% 미만 " + weakNow + "개만 압축 스캔하고 시험 보러 가요.");
+        if (weakTarget === 0) push("ok", "🎉", "모든 단어가 95%+ 완전암기예요. 시험 잘 보세요!");
+        else push("warn", "🔥", "시험 당일! 아직 완전암기 아닌 " + weakTarget + "개만 압축 스캔하고 시험 보러 가요.");
       } else if (focus === "d1") {
-        if (unseen.length > 0) push("warn", "🔥", "D-1! 아직 미학습 " + unseen.length + "개가 있어요. 오늘 전부 훑고 95% 미만 " + weakNow + "개를 압축 스캔하세요.");
-        else if (weakNow > 0) push("ok", "🔥", "D-1 최종 약점 압축 스캔 — 95% 미만 " + weakNow + "개만 빠르게 훑어요.");
-        else push("ok", "🎉", "D-1인데 모든 단어가 95%+예요. 가볍게 한 번만 훑고 쉬어요.");
+        if (unseen.length > 0) push("warn", "🔥", "D-1! 아직 미학습 " + unseen.length + "개가 있어요. 시험일 기준 95% 미만 " + weakTarget + "개(미학습 포함)를 오늘 모두 압축 스캔하세요.");
+        else if (weakTarget > 0) push("warn", "🔥", "D-1 최종 약점 압축 스캔 — 시험일 기준 95% 미만 " + weakTarget + "개만 빠르게 훑어요.");
+        else push("ok", "🎉", "D-1인데 모든 단어가 시험일 기준 95%+예요. 가볍게 한 번만 훑고 쉬어요.");
       } else if (focus === "normal") {
         const load = reviewToday + newToday;
         const needTouches = Math.ceil(unseen.length * 2 + weakLearned.length * 1.2 + dueNow.length);
@@ -335,28 +349,44 @@
       return {
         now: now, todayStart: todayStart, examStart: examStart, examRef: examRef,
         daysLeft: daysLeft, total: total, learned: learned, mastered: mastered,
-        avgRetention: avgRetention, unseenCount: unseen.length, dueNowCount: dueNow.length,
-        reviewToday: reviewToday, newToday: newToday, weakNow: weakNow,
+        avgRetention: avgRetention, avgTargetRetention: avgTargetRetention,
+        unseenCount: unseen.length, dueNowCount: dueNow.length,
+        reviewToday: reviewToday, newToday: newToday, weakNow: weakNow, weakTarget: weakTarget,
         d1Scan: d1Scan, ddayScan: ddayScan, timeline: timeline,
         warnings: warnings, level: level, focus: focus,
         target: FSRS.TARGET
       };
     }
 
-    /* 오늘의 학습 큐: 일반 → (오늘 복습 대기) + (새 단어 newToday개) / D-1·D-Day → 95% 미만 약점 스캔 */
-    function todayQueue(cards, plan, now) {
+    /* 목표 기준 95% 미만 약점 카드 — 기억률이 낮은 순 */
+    function weakCards(cards, now, examRef) {
+      const weak = (cards || []).filter(function (c) { return isWeak(c, now, examRef); });
+      weak.sort(function (a, b) { return targetR(a, now, examRef) - targetR(b, now, examRef); });
+      return weak;
+    }
+
+    /* 오늘의 학습 큐 (기준 통일)
+     *  - D-1·D-Day: 목표 기준(시험일 예측 / D-Day는 지금) 95% 미만 약점 스캔 전체 → mode "scan"
+     *  - 그 외: (오늘 복습 대기 due≤now) + (새 단어 newToday개) → mode "plan"
+     *    둘 다 0개인데 목표 기준 95% 미만인 '학습한' 약점이 남아 있으면 약점 보충 → mode "weakfill"
+     *  반환 { ids, mode, due, neu, weak } */
+    function queueFor(cards, plan, now) {
       const list = cards || [];
       const examRef = plan && plan.examRef;
       if (plan && (plan.focus === "dday" || plan.focus === "d1")) {
-        const weak = list.filter(function (c) { return !c || !c.reps || rNow(c, now) < FSRS.TARGET; });
-        weak.sort(function (a, b) { return rNow(a, now) - rNow(b, now); });
-        return weak.map(function (c) { return c.id; });
+        const weak = weakCards(list, now, examRef);
+        return { ids: weak.map(function (c) { return c.id; }), mode: "scan", due: 0, neu: 0, weak: weak.length };
       }
       const due = list.filter(function (c) { return c.reps && c.due <= now; }).sort(function (a, b) { return a.due - b.due; });
       const neu = list.filter(function (c) { return !c.reps; });
       const take = plan ? Math.min(plan.newToday, neu.length) : neu.length;
-      return due.map(function (c) { return c.id; }).concat(neu.slice(0, take).map(function (c) { return c.id; }));
+      const ids = due.map(function (c) { return c.id; }).concat(neu.slice(0, take).map(function (c) { return c.id; }));
+      if (ids.length) return { ids: ids, mode: "plan", due: due.length, neu: take, weak: 0 };
+      const weakLearned = weakCards(list.filter(function (c) { return !!(c && c.reps); }), now, examRef);
+      if (weakLearned.length) return { ids: weakLearned.map(function (c) { return c.id; }), mode: "weakfill", due: 0, neu: 0, weak: weakLearned.length };
+      return { ids: [], mode: "plan", due: 0, neu: 0, weak: 0 };
     }
+    function todayQueue(cards, plan, now) { return queueFor(cards, plan, now).ids; }
 
     /* 플래시카드용 우선순위 정렬: 복습 대기 → 새 단어 → 학습중 → 완전암기 */
     function priorityOrder(ids, cardState, now, examStart) {
@@ -372,7 +402,8 @@
     return {
       COMFORT: COMFORT, HARD: HARD, NEW_COMFORT: NEW_COMFORT, NEW_HARD: NEW_HARD, STUDY_CAP: STUDY_CAP,
       STATUS_LABEL: STATUS_LABEL,
-      rNow: rNow, rExam: rExam, status: status, computePlan: computePlan, todayQueue: todayQueue, priorityOrder: priorityOrder
+      rNow: rNow, rExam: rExam, targetR: targetR, isMastered: isMastered, isWeak: isWeak,
+      status: status, computePlan: computePlan, queueFor: queueFor, todayQueue: todayQueue, priorityOrder: priorityOrder
     };
   })();
 
@@ -1019,7 +1050,7 @@
   function examRefAt(now) {
     const ms = parseDateStr(App.state.examDate);
     if (ms == null) return null;
-    return ms >= startOfDay(now) ? ms : null;
+    return ms > startOfDay(now) ? ms : null; // 시험일이 오늘 이후일 때만 '시험일 예측' 기준 — D-Day는 지금 기준
   }
   function gradeCard(card, g) {
     const now = Date.now();
@@ -1351,16 +1382,16 @@
     const recs = selectedRecs();
     if (!recs.length) { toast("시험 범위 DAY를 먼저 체크해 주세요."); return; }
     const plan = Plan.computePlan(recs, App.state.examDate, now);
-    const ids = Plan.todayQueue(recs, plan, now);
-    if (!ids.length) {
+    const q = Plan.queueFor(recs, plan, now);
+    if (!q.ids.length) {
       if (plan.focus === "dday" || plan.focus === "d1" || plan.mastered >= plan.total) toast("🎉 오늘 할 복습·새 단어가 없어요! 모든 단어가 95%+예요.");
       else toast("오늘 플랜으로 할 단어가 없어요. 시험일을 확인해 주세요.");
       return;
     }
     let title = "오늘의 플랜";
-    if (plan.focus === "d1") title = "D-1 약점 압축 스캔";
-    else if (plan.focus === "dday") title = "D-DAY 최종 스캔";
-    startSession("flash", ids, { title: title, source: "plan" });
+    if (q.mode === "scan") title = (plan.focus === "dday") ? "D-DAY 최종 스캔" : "D-1 약점 압축 스캔";
+    else if (q.mode === "weakfill") title = "약점 보충 스캔 (95% 미만)";
+    startSession("flash", q.ids, { title: title, source: "plan" });
   }
   function startMode(mode) {
     if (mode === "exam") { goTab("exam"); return; }
@@ -1704,6 +1735,35 @@
     return '<div class="card"><div class="empty">📚 아직 시험 범위가 없어요.<br>계획 탭에서 <b>DAY 2~3개</b>를 체크하면 학습을 시작할 수 있어요.<br><br><button class="btn primary small" data-act="tab" data-tab="home">계획에서 DAY 고르기</button></div></div>';
   }
 
+  /* '오늘 플랜 시작' 버튼 문구·설명 — 큐 모드(scan/weakfill/plan)와 실제로 여는 카드 수를 그대로 반영한다 */
+  function planStartCopy(plan, q) {
+    const n = q.ids.length;
+    if (q.mode === "scan") {
+      const isD1 = plan.focus !== "dday";
+      return {
+        btn: "▶ 오늘 플랜 시작 — " + (isD1 ? "D-1 약점 스캔 " : "D-Day 최종 스캔 ") + n + "개",
+        cap: isD1
+          ? "시험일 기준 95% 미만 " + n + "개" + (plan.reviewToday || plan.newToday ? " (" + [plan.reviewToday ? "오늘 복습 대기 " + plan.reviewToday + "개 포함" : "", plan.newToday ? "새 단어 " + plan.newToday + "개" : ""].filter(Boolean).join(" · ") + ")" : "") + "를 플래시카드로 훑어요."
+          : "지금 완전암기 아닌 " + n + "개" + (plan.newToday ? " (미학습 " + plan.newToday + "개 포함)" : "") + "를 플래시카드로 최종 점검해요."
+      };
+    }
+    if (q.mode === "weakfill") {
+      return {
+        btn: "▶ 오늘 플랜 시작 — 약점 보충 " + n + "개",
+        cap: "오늘 복습 대기 " + plan.reviewToday + " · 새 단어 " + plan.newToday + "이지만 " + (plan.examRef ? "시험일 기준 " : "지금 기준 ") + "95% 미만 약점 " + n + "개가 있어요 — 약점만 먼저 훑어요."
+      };
+    }
+    return {
+      btn: "▶ 오늘 플랜 시작 — 복습 " + plan.reviewToday + " + 새 단어 " + plan.newToday,
+      cap: "오늘 복습 대기 " + plan.reviewToday + "개 + 새 단어 " + plan.newToday + "개를 플래시카드로 시작해요."
+    };
+  }
+  function planStartCap(plan, q, copy) {
+    if (q.ids.length) return copy.cap;
+    if (plan.mastered >= plan.total && plan.total > 0) return "모든 단어가 95%+ 완전암기예요 — 오늘 할 복습·새 단어가 없어요.";
+    return "지금은 시작할 단어가 없어요 — 시험일·DAY 선택을 확인해 주세요.";
+  }
+
   function viewHome() {
     const now = Date.now();
     const sel = selectedSets();
@@ -1728,9 +1788,11 @@
       examSub = "시험일을 넣으면 D-N과 목표 기억률 95% 역산 루틴을 자동 계산해요.";
     }
 
-    // D-1 · D-Day
+    // D-1 · D-Day — 시뮬레이션(매일 Good 가정) "예상" 수치라 일반·D-1에서는 문구에 '예상'을 명시. D-Day 당일의 D-Day 스캔은 지금 기준 weakNow.
     const d1Txt = plan.d1Scan == null ? "—" : String(plan.d1Scan);
     const ddayTxt = plan.ddayScan == null ? "—" : String(plan.ddayScan);
+    const d1Note = plan.focus === "dday" ? "D-1은 지났어요" : (plan.focus === "normal" || plan.focus === "d1") ? "루틴 후 시험일 95% 미만 예상" : (plan.focus === "past" ? "새 시험일을 입력하세요" : "시험일 입력 시 계산");
+    const ddayNote = plan.focus === "dday" ? "지금 완전암기 아닌" : (plan.focus === "normal" || plan.focus === "d1") ? "마지막 점검 예상" : (plan.focus === "past" ? "새 시험일을 입력하세요" : "시험일 입력 시 계산");
 
     // 타임라인
     let timeline = "";
@@ -1748,29 +1810,47 @@
 
     const warningsHTML = plan.warnings.map(function (w) { return '<div class="alert ' + w.level + '"><span>' + w.icon + '</span><span>' + esc(w.text) + '</span></div>'; }).join("");
 
-    const queueIds = recs.length ? Plan.todayQueue(recs, plan, now) : [];
-    const startDisabled = queueIds.length ? "" : "disabled";
+    const q = recs.length ? Plan.queueFor(recs, plan, now) : { ids: [], mode: "plan", due: 0, neu: 0, weak: 0 };
+    const startDisabled = q.ids.length ? "" : "disabled";
+    const startCopy = planStartCopy(plan, q);
+    const startCap = planStartCap(plan, q, startCopy);
 
-    // DAY 목록
+    // 기준 안내 — 95%+ 완전암기·평균·D-1 약점·D-Day 스캔·오늘 플랜이 같은 기준임을 명시
+    let basisTxt;
+    if (plan.examRef) {
+      basisTxt = "기준: 시험일(" + dateStr(plan.examRef) + ") 예측 기억률 — 95%+·평균·D-1 약점·스캔 모두 같은 기준 · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
+    } else if (plan.focus === "dday") {
+      basisTxt = "기준: 지금 기억률 (시험 당일 — 지금 기준으로 스캔) · 지금 기억률 평균 " + Math.round(plan.avgRetention * 100) + "%";
+    } else {
+      basisTxt = "기준: 지금 기억률 — 시험일을 넣으면 시험일 예측 기준으로 계산해요";
+    }
+
+    // DAY 목록 — 평균은 목표 기준(시험일 예측 / 없으면 지금) 기억률 평균, 95%+ 는 같은 기준 95% 이상 단어 수
     const dayRows = App.sets.map(function (s) {
       const isSel = App.state.selected.indexOf(s.id) >= 0;
-      let learned = 0, sumR = 0, mastered = 0;
+      let learned = 0, sumR = 0, sumTarget = 0, mastered = 0;
       (s.cards || []).forEach(function (c) {
         const r = recOf(c);
         if (r.reps) learned++;
         sumR += Plan.rNow(r, now);
-        const st = Plan.status(r, now, plan.examRef);
-        if (st === "mastered") mastered++;
+        sumTarget += Plan.targetR(r, now, plan.examRef);
+        if (Plan.isMastered(r, now, plan.examRef)) mastered++;
       });
       const cnt = (s.cards || []).length;
-      const avg = cnt ? Math.round(sumR / cnt * 100) : 0;
+      const avgNow = cnt ? Math.round(sumR / cnt * 100) : 0;
+      const avgTarget = cnt ? Math.round(sumTarget / cnt * 100) : 0;
       const pct = cnt ? Math.round(learned / cnt * 100) : 0;
       const label = s.custom ? esc(s.name) : ("DAY " + pad2(s.day));
+      const rateLabel = plan.examRef ? ("시험일 " + avgTarget + "%") : ("현재 " + avgNow + "%");
+      const rateCls = "dr" + (plan.examRef ? (avgTarget < 95 ? " below" : "") : (avgNow < 50 ? " low" : ""));
+      const rateTitle = plan.examRef
+        ? ("시험일(" + dateStr(plan.examRef) + ") 예측 기억률 평균 " + avgTarget + "% · 95%+ = 복습 대기 아니고 시험일 예측 95% 이상 " + mastered + "개 · 지금 기억률 평균 " + avgNow + "%")
+        : ("지금 기억률 R(now) 평균 " + avgNow + "% · 95%+ = 복습 대기 아니고 지금 95% 이상 " + mastered + "개");
       return '<li><label class="day-row ' + (isSel ? "sel " : "") + (s.custom ? "custom" : "") + '">' +
         '<input type="checkbox" data-act="toggleDay" data-id="' + esc(s.id) + '" ' + (isSel ? "checked" : "") + ' aria-label="' + esc(s.name) + ' 선택">' +
         '<span class="day-main"><span class="day-top"><b>' + label + '</b>' +
         '<span class="dm">' + cnt + '단어 · 학습 ' + learned + '/' + cnt + ' · 95%+ ' + mastered + '</span>' +
-        '<span class="dr' + (avg < 50 ? " low" : "") + '">평균 ' + avg + '%</span></span>' +
+        '<span class="' + rateCls + '" title="' + esc(rateTitle) + '">' + rateLabel + '</span></span>' +
         '<span class="bar"><i style="width:' + pct + '%"></i></span></span></label></li>';
     }).join("");
 
@@ -1796,13 +1876,15 @@
           '<div class="ps-tile' + (plan.reviewToday ? " amber" : "") + '"><b>' + plan.reviewToday + '</b><i>오늘 복습 대기</i></div>' +
           '<div class="ps-tile"><b>' + plan.mastered + '/' + plan.total + '</b><i>95%+ 완전암기</i></div>' +
         '</div>' +
+        '<div class="plan-basis">' + esc(basisTxt) + '</div>' +
         warningsHTML +
         '<div class="d1-row">' +
-          '<div class="d1-box d1"><b>D-1 약점 압축</b><em>' + d1Txt + '</em>개 · 95% 미만만 초고속 스캔</div>' +
-          '<div class="d1-box dday"><b>D-Day 최종 스캔</b><em>' + ddayTxt + '</em>개 · 마지막 점검</div>' +
+          '<div class="d1-box d1" title="오늘 루틴(매일 Good 가정)을 마친 뒤 D-1 시점의 시험일 예측 95% 미만 예상 수 · 지금 시험일 기준 95% 미만은 ' + plan.weakTarget + '개"><b>D-1 약점 압축</b><em>' + d1Txt + '</em>개 · ' + esc(d1Note) + '</div>' +
+          '<div class="d1-box dday" title="D-Day 시점의 시험일 예측(또는 D-Day 당일 지금 기준) 95% 미만 예상 수 · 지금 시험일 기준 95% 미만은 ' + plan.weakTarget + '개"><b>D-Day 최종 스캔</b><em>' + ddayTxt + '</em>개 · ' + esc(ddayNote) + '</div>' +
         '</div>' +
         timeline +
-        '<button class="btn primary block" style="margin-top:10px" data-act="startPlan" ' + startDisabled + '>▶ 오늘 플랜 시작 — 복습 ' + plan.reviewToday + ' + 새 단어 ' + plan.newToday + '</button>' +
+        '<button class="btn primary block" style="margin-top:10px" data-act="startPlan" ' + startDisabled + '>' + esc(startCopy.btn) + '</button>' +
+        '<div class="tl-cap start-cap">' + esc(startCap) + '</div>' +
       '</section>' +
 
       '<section class="card scope-card">' +
@@ -1956,6 +2038,8 @@
     const now = Date.now();
     const recs = cards.map(recOf);
     const plan = Plan.computePlan(recs, App.state.examDate, now);
+    const q = Plan.queueFor(recs, plan, now);
+    const startCopy = planStartCopy(plan, q);
     const clozeCount = cards.filter(function (c) { return !!c.example; }).length;
 
     return '' +
@@ -1979,8 +2063,8 @@
           '<div class="ps-tile' + (plan.reviewToday ? " amber" : "") + '"><b>' + plan.reviewToday + '</b><i>복습 대기</i></div>' +
           '<div class="ps-tile"><b>' + plan.mastered + '/' + plan.total + '</b><i>95%+ 완전암기</i></div>' +
         '</div>' +
-        '<p class="small muted" style="margin:8px 0">복습 대기 ' + plan.reviewToday + '개 + 새 단어 ' + plan.newToday + '개를 플래시카드로 바로 시작해요.</p>' +
-        '<button class="btn primary block" data-act="startPlan">▶ 오늘의 플랜 시작</button>' +
+        '<p class="small muted" style="margin:8px 0">' + esc(planStartCap(plan, q, startCopy)) + '</p>' +
+        '<button class="btn primary block" data-act="startPlan" ' + (q.ids.length ? "" : "disabled") + '>' + esc(startCopy.btn) + '</button>' +
       '</section>' +
       '<button class="btn ghost small block" data-act="tab" data-tab="home">계획에서 범위·시험일 바꾸기</button>';
   }
