@@ -2519,6 +2519,27 @@
     else el.innerHTML = "";
   }
 
+  /* 같은 카드가 화면에 그대로 남는 재렌더(보기 선택→채점 표시, 힌트 토글, 채점 버튼 등)에서는
+   * .fade-in 이 불필요하게 다시 재생되지 않게 하는 키. 카드/문제가 바뀔 때만 키가 달라진다.
+   * (플래시카드는 뒤집기 = 뜻 펼침이 UX라 revealed 도 키에 넣어 기존 페이드인을 유지한다) */
+  function viewFadeKey() {
+    if (App.ui.view === "session") {
+      const s = App.ui.session;
+      if (!s || s.finished) return "session:summary";
+      const card = currentCard(s);
+      if (!card) return "session:summary";
+      if (s.mode === "flash") return "session:" + s.idx + ":" + card.id + ":r" + (s.revealed ? 1 : 0);
+      return "session:" + s.idx + ":" + card.id;
+    }
+    if (App.ui.view === "exam") {
+      const ex = App.ui.exam;
+      if (!ex || ex.finished) return "exam:result";
+      const q = ex.questions[ex.idx];
+      return "exam:" + ex.idx + ":" + (q ? q.cardId : "");
+    }
+    return App.ui.view;
+  }
+
   function render() {
     if (!App.state) return;
     renderPocaStrip();
@@ -2539,6 +2560,12 @@
       case "blinker": html = viewBlinker(); break;
       default: html = viewHome();
     }
+    /* 풀이 화면(학습·모의시험)에서 같은 카드/문제가 그대로면 #view 에 no-fade 를 걸어
+     * 새로 들어온 카드 조각의 페이드인(.fade-in) 재생을 막는다. 카드가 바뀌면 다시 재생. */
+    const fadeKey = viewFadeKey();
+    const skipFade = fadeKey === App.ui._lastFadeKey && (App.ui.view === "session" || App.ui.view === "exam");
+    App.ui._lastFadeKey = fadeKey;
+    v.className = skipFade ? "no-fade" : "";
     v.innerHTML = html;
     renderModals();
     afterRender();
@@ -2882,10 +2909,22 @@
     render();
     initData();
   }
-  /* ☁ GitHub 진척도 동기화 반영 (sync.js → progresssync:applied) */
+  /* ☁ GitHub 진척도 동기화 반영 (sync.js → progresssync:applied)
+   * 항상 상태·인덱스·포카 바는 갱신하되, 풀이 중(session·exam·blinker 진행)에는 render() 로
+   * #view 를 통째로 갈아 끼우지 않는다 — 카드(.flash-card/.q-card.fade-in)가 지워졌다
+   * 다시 생기며 하얀 카드가 깜빡이던 원인. 홈·계획·암기 리스트·결과 화면은 기존처럼 render(). */
+  function isQuizInProgress() {
+    const v = App.ui.view;
+    if (v === "session") { const s = App.ui.session; return !!(s && !s.finished); }
+    if (v === "exam") { const ex = App.ui.exam; return !!(ex && !ex.finished); }
+    if (v === "blinker") { const b = App.ui.blinker; return !!(b && b.running && !b.finished); }
+    return false;
+  }
   window.addEventListener("progresssync:applied", function () {
     App.state = loadState();
     if (App.data) rebuildIndex();
+    renderPocaStrip();
+    if (isQuizInProgress()) return; /* 풀이 중: 카드 DOM 유지 · 상태·포카 바만 조용히 갱신 */
     render();
   });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
