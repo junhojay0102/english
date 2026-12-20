@@ -18,6 +18,10 @@
  *        배지(⏳ 저장 중)를 띄우지 않고 45초 주기 플래시(timeFlushMs)로 묶어 조용히 올린다
  *        (reset_seq/spent_seq 가 바뀌면 중요 변경 → 즉시 1.5초 디바운스 푸시)
  *      · hidden/pagehide 시 S.dirty || S.timeDirty 면 즉시 pushNow() 시도 (실패해도 데이터는 localStorage 에 남음)
+ *  - 네트워크 시간 제한: 모든 GitHub 요청(GET·PUT·토큰 확인)에 AbortController 타임아웃(requestTimeoutMs = 15초).
+ *      Wi-Fi 가 끊기거나 연결이 멈춰 fetch 가 영원히 pending 이면 S.pushing 이 풀리지 않아
+ *      ⏳ 저장 중 에서 영구 고정되던 버그(2026-12-20) 수정 — 시간 초과 시 명확한 오류로 끝낸다.
+ *      시간 초과·네트워크 오류로 실패하면 5초 → 10초 간격 자동 재시도(오류 배지 유지, 성공하면 ☁ 복구)
  *  - 409 Conflict: 원격을 다시 읽고 재병합 후 1회 재시도
  *  - 토큰은 절대 파일/로그/화면에 노출하지 않는다 (모달에는 '저장됨/없음'만 표시)
  */
@@ -51,6 +55,8 @@
     timeDirty: false,
     pushTimer: null,
     timeFlushTimer: null,
+    retryTimer: null,
+    retryCount: 0,
     pushing: false,
     pulling: false,
     lastSyncedAt: 0,
@@ -297,6 +303,71 @@
     return (e && e.message) || String(e);
   }
 
+  /* ── 네트워크 요청 시간 제한 ──
+     연결이 멈춘 채 fetch() 가 영원히 pending 이면 S.pushing 이 풀리지 않고, 1초 폴링이 배지·디바운스를
+     계속 '⏳ 저장 중' 으로 되돌려 영구 고정됐다(2026-12-20). 모든 GitHub 요청에 AbortController 시간 제한을
+     두고(기본 15초) 응답 본문이 멈춘 경우까지 같은 타이머로 끊는다. */
+  function timeoutError(ms) {
+    var e = new Error("네트워크 응답 시간 초과 (" + Math.round(ms / 1000) + "초) — 잠시 후 다시 시도해요");
+    e.timeout = true;
+    return e;
+  }
+  function isTransientError(e) {
+    if (!e) return false;
+    if (e.timeout || e.network) return true;
+    return e.status >= 500 || e.status === 429;
+  }
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    var ms = timeoutMs == null ? CFG.requestTimeoutMs : timeoutMs;
+    var opts = Object.assign({}, options || {});
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timedOut = false;
+    var timer = null;
+    if (ctrl) {
+      opts.signal = ctrl.signal;
+      timer = setTimeout(function () { timedOut = true; try { ctrl.abort(); } catch (e) { /* */ } }, ms);
+    }
+    try {
+      var res = await fetch(url, opts);
+      var text = await res.text();          /* 본문 스트림이 멈춰도 같은 타이머의 abort 로 끊긴다 */
+      return {
+        ok: !!res.ok,
+        status: res.status,
+        text: text,
+        json: function () {
+          if (!text) return Promise.resolve(null);
+          try { return Promise.resolve(JSON.parse(text)); } catch (e) { return Promise.reject(e); }
+        }
+      };
+    } catch (e) {
+      if (timedOut || (e && e.name === "AbortError")) throw timeoutError(ms);
+      if (!ctrl) throw e;
+      var ne = new Error("네트워크 연결 오류 — 인터넷 연결을 확인해 주세요");
+      ne.network = true;
+      throw ne;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /* ── 조용한 자동 재시도 — 시간 초과/네트워크 오류로 실패하면 5초 → 10초 간격 ──
+     오류 배지(⚠️)는 유지한 채 백그라운드에서 다시 시도하고, 성공하면 ☁ 동기화됨 으로 복구한다.
+     밀린 변경(S.dirty / S.timeDirty)이 있으면 pushNow, 없으면 pull 로 원격과 다시 맞춘다. */
+  function clearRetry() {
+    if (S.retryTimer) { clearTimeout(S.retryTimer); S.retryTimer = null; }
+  }
+  function scheduleRetry() {
+    if (S.retryTimer) return;
+    var delay = Math.min(CFG.retryMaxMs, CFG.retryBaseMs * Math.pow(2, Math.min(S.retryCount, 4)));
+    S.retryCount = Math.min(S.retryCount + 1, 4);
+    S.retryTimer = setTimeout(function () {
+      S.retryTimer = null;
+      if (S.pushing || S.pulling) { scheduleRetry(); return; }
+      if ((S.dirty || S.timeDirty) && readToken()) pushNow({ silent: !S.dirty, background: true });
+      else pull();
+    }, delay);
+  }
+
   /* ── GitHub Contents API ── */
   function publicHeaders() {
     return {
@@ -306,7 +377,7 @@
   }
   /* token 이 있으면 Authorization 헤더(5000회/시간), 없으면 무인증(60회/시간)으로 sync-data 브랜치의 파일을 조회한다 */
   async function apiGet(token) {
-    var res = await fetch(CFG.apiUrl + "?ref=" + encodeURIComponent(CFG.branch) + "&t=" + Date.now(), {
+    var res = await fetchWithTimeout(CFG.apiUrl + "?ref=" + encodeURIComponent(CFG.branch) + "&t=" + Date.now(), {
       method: "GET",
       headers: token ? authHeaders(token) : publicHeaders(),
       cache: "no-store"
@@ -339,7 +410,7 @@
       branch: CFG.branch
     };
     if (sha) body.sha = sha;
-    var res = await fetch(CFG.apiUrl, {
+    var res = await fetchWithTimeout(CFG.apiUrl, {
       method: "PUT",
       headers: Object.assign({}, authHeaders(token), { "Content-Type": "application/json" }),
       body: JSON.stringify(body)
@@ -385,6 +456,7 @@
     if (S.status === "readonly" || S.status === "synced") { /* keep */ }
     try {
       var hit = await readRemote();                       // null = sync-data 에 아직 파일 없음(404)
+      S.retryCount = 0; clearRetry();                     // 원격 응답 성공 — 재시도 백오프 초기화
       var remote = hit ? hit.doc : Core.emptyDoc();
       var merged = Core.mergeDocs(readLocal(), remote, new Date().toISOString());
       applyMerged(merged);
@@ -400,6 +472,7 @@
     } catch (e) {
       S.lastError = friendlyError(e);
       setStatus(readToken() ? "error" : "readonly");
+      if (isTransientError(e)) scheduleRetry();           // 시간 초과/네트워크 오류만 조용히 재시도
     } finally { S.pulling = false; }
   }
 
@@ -446,6 +519,7 @@
 
   async function pushNow(opts) {
     var silent = !!(opts && opts.silent) && !S.dirty;
+    var background = !!(opts && opts.background);        // 자동 재시도: 오류 배지를 유지한 채 조용히 다시 보낸다
     if (S.pushing) {
       if (silent) { scheduleTimeFlush(); }
       else { S.dirty = true; schedulePush(CFG.debounceMs); }
@@ -455,9 +529,10 @@
     if (!token) { setStatus("readonly"); return; }
     S.pushing = true;
     S.dirty = false;
+    clearRetry();
     if (S.pushTimer) { clearTimeout(S.pushTimer); S.pushTimer = null; }
     if (S.timeFlushTimer) { clearTimeout(S.timeFlushTimer); S.timeFlushTimer = null; }
-    if (!silent) setStatus("saving");
+    if (!silent && !background) setStatus("saving");
     try {
       var remote = await apiGet(token);
       var merged = Core.mergeDocs(readLocal(), remote ? remote.doc : Core.emptyDoc(), new Date().toISOString());
@@ -476,6 +551,8 @@
       S.lastError = "";
       S.dirty = false;
       S.timeDirty = false;
+      S.retryCount = 0;
+      clearRetry();
       var late = detectLateChanges(sentRaw);
       if (late.important) {
         schedulePush();                                  // PUT 중 새로 생긴 '중요 변경'만 재예약 (⏳ 저장 중)
@@ -485,13 +562,15 @@
       }
     } catch (e) {
       S.lastError = friendlyError(e);
+      var transient = isTransientError(e);
       if (silent) {
         S.timeDirty = true;
         setStatus("error");
-        scheduleTimeFlush();
+        if (transient) scheduleRetry(); else scheduleTimeFlush();
       } else {
         S.dirty = true;
-        setStatus("error");
+        setStatus("error");                             // 시간 초과여도 finally 로 S.pushing 해제 → ⏳ 저장 중 탈출
+        if (transient) scheduleRetry();
       }
     } finally { S.pushing = false; }
   }
@@ -561,7 +640,7 @@
     btn.textContent = "확인 중...";
     setMsg("GitHub에 토큰을 확인하는 중...", "info");
     try {
-      var res = await fetch(CFG.repoApiUrl + "?t=" + Date.now(), { method: "GET", headers: authHeaders(raw), cache: "no-store" });
+      var res = await fetchWithTimeout(CFG.repoApiUrl + "?t=" + Date.now(), { method: "GET", headers: authHeaders(raw), cache: "no-store" });
       if (res.status === 401) { setMsg("토큰이 유효하지 않아 (401). 복사한 값이 맞는지 확인해 줘.", "err"); return; }
       if (res.status === 404) { setMsg("이 토큰으로 junhojay0102/study-lab 저장소에 접근할 수 없어 (404). Fine-grained 토큰이면 Repository access에 study-lab을 추가해 줘.", "err"); return; }
       if (res.status === 403) { setMsg("권한 오류(403)야. 잠시 후 다시 시도하거나 토큰 권한을 확인해 줘.", "err"); return; }
@@ -573,11 +652,12 @@
       }
       writeRaw(CFG.patKey, raw);
       if (input) input.value = "";
+      S.retryCount = 0; clearRetry();
       setMsg("토큰 저장 완료! 첫 동기화를 시작할게.", "ok");
       updateModalInfo();
       setTimeout(function () { closeModal(); schedulePush(0); }, 450);
     } catch (err) {
-      setMsg("네트워크 오류로 토큰을 확인하지 못했어. 연결을 확인해 줘.", "err");
+      setMsg((err && err.timeout) ? "토큰 확인 시간 초과 (15초) — 연결을 확인하고 다시 시도해 줘." : "네트워크 오류로 토큰을 확인하지 못했어. 연결을 확인해 줘.", "err");
     } finally {
       btn.disabled = false;
       btn.textContent = prev;
@@ -585,6 +665,7 @@
   }
   function deleteToken() {
     removeRaw(CFG.patKey);
+    clearRetry(); S.retryCount = 0;
     setStatus("readonly");
     setMsg("저장된 토큰을 삭제했어. 이제 이 기기는 읽기 전용(로컬 저장만)이야.", "info");
     updateModalInfo();
@@ -711,7 +792,7 @@
     openModal: openModal,
     closeModal: closeModal,
     getStatus: function () {
-      return { status: S.status, lastError: S.lastError, lastSyncedAt: S.lastSyncedAt, hasToken: !!readToken(), dirty: !!S.dirty, timeDirty: !!S.timeDirty };
+      return { status: S.status, lastError: S.lastError, lastSyncedAt: S.lastSyncedAt, hasToken: !!readToken(), dirty: !!S.dirty, timeDirty: !!S.timeDirty, pushing: !!S.pushing, pulling: !!S.pulling, retrying: !!S.retryTimer };
     }
   };
 
@@ -744,6 +825,9 @@
     },
     debounceMs: 1500,
     timeFlushMs: 45000,           /* K.time 타이머 틱 전용 플러시 주기 — 1초 폴링마다 배지·디바운스가 흔들리지 않게 */
+    requestTimeoutMs: 15000,      /* GitHub 요청(GET·PUT·토큰 확인) 최대 대기 — 연결이 멈춰도 ⏳ 저장 중 에서 영구 고정되지 않게 */
+    retryBaseMs: 5000,            /* 시간 초과/네트워크 오류 뒤 자동 재시도 첫 대기 */
+    retryMaxMs: 10000,            /* 자동 재시도 최대 대기 (5초 → 10초 간격) */
     pollMs: 1000
   };
   var POCA_CARD_IDS = [
