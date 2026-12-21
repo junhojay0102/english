@@ -140,3 +140,14 @@ python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기�
 - `listStars`(별표)는 기존 단어별 `{v,t}` tombstone LWW 유지, `activeSession` tombstone 유지.
 - 캐시 버스터: `vocab.html` `sync.js?v=20261221-resetsync` · `vocab.css?v=20261221-resetsync` (그 외 기존 버스터 유지). `sync-data`/`data/progress.json` 무수정.
 - 검증: 라이브 `https://junhojay0102.github.io/english/` Pages `built dcb1b46` — `vocab.html` 새 버스터 · `sync.js` 바이트 동일 · StudySupport UA 에서 칩 `bottom 82px` · 로드 오류 0. `study-lab/qa/sync.test.js` 47/47(바이트 동일·영어 vocab.css 82px 확인 포함).
+
+### 🔒 어머님 투명 검증 공부 타이머 — 무입력 90초 컷 + 실제 단어 채점 액션 필수 (2026-12-21)
+
+- study-lab `reward.js` 와 같은 `createStrictTimerCore` 코어(양쪽 동일 코드, Node 테스트용 `VocabCore.StrictTimer` 로도 노출)로 함보카 공부 시간 트래킹을 강화했다.
+- 무입력 컷 `IDLE_CAP_MS = 90 * 1000` (기존 5분 → 90초). 단어 세션(플래시카드·4지선다·예문 빈칸·받아쓰기·깜빡이·모의시험)이 보이고 무입력 90초 이내일 때 흐르는 시간은 pending 버퍼에만 모으고, 실제 단어 채점이 있을 때만 `total_seconds`·`bucket_seconds` 로 확정한다. 단순 터치·스크롤만으로는 0초도 적립되지 않는다.
+- 버퍼 상한 **180초**. 상한 초과 방치 시간과 `visibilitychange hidden`·`pagehide`·90초 유휴 만료 시 미확정 버퍼는 전량 폐기하고 `proof.discarded_seconds`·`discarded_events` 에 기록.
+- 실제 풀이 액션 훅: 플래시카드 `flashGrade`, 4지선다·예문 빈칸(4지선다/직접 입력)·받아쓰기 `finishAnswer`, 모의시험 `examNext` 응답 시 `TimeReward.noteStudyAction("vocab", …)` → `vocab_actions` +1. `progresssync:applied` 에서 `TimeReward.reload()` 로 다른 기기와 병합된 시간·proof 를 반영한다.
+- `study_lab_time_v1` 하위 호환 선택 필드: `proof = { sci_actions, kor_actions, vocab_actions, discarded_seconds, discarded_events, last_action_at, idle_cap_s:90, version:2 }` — 기존 필드 100% 보존, legacy 데이터(proof 없음)는 0 기본값으로 호환.
+- `sync.js` 는 study-lab 과 **바이트 동일**(sha256 `4892ab1f…121f2`): `normalizeProof`·`mergeTime` 각 카운터 `Math.max`, `localIsEmpty`·`timeTickOnly`·`dataNoTimeTicks` proof 반영.
+- 캐시 버스터: `vocab.js?v=20261221-stricttimer` · `sync.js?v=20261221-stricttimer` (`vocab.css`·`hyp-roulette` 기존 유지). `sync-data`/`data/progress.json` 무수정.
+- 검증: `node qa/sync.test.js` **56/56 PASS**(`VocabCore.StrictTimer` 로 90초 컷·단순 터치 0초·60초 확정·180초 상한 검증 포함) · Playwright 360×800 (`study-lab/qa/qa_stricttimer_360.py`, Playwright Clock · 모의 API 스텁) 로컬 **87/87 PASS** · 라이브 **87/87 PASS**(커밋 `a323f7e`, Pages `built`): 90초 방치 0초·`discarded 90초` / 단순 터치 5회 0초·`discarded 70초` / 60초 고민 후 플래시카드 채점 `+60초`·`vocab_actions=1` / 500초 방치 후 4지선다 응답 `+180초`·`discarded=320초` / 스텁 PUT 에 proof 반영 / 콘솔·페이지 오류 0 · 가로 넘침 0. 스크린샷 `downloads/study-lab-stricttimer-qa/local-english-flash-after-grade-360.png` · `local-english-quiz-after-cap-360.png` 등.
