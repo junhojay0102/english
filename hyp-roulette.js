@@ -345,9 +345,13 @@
   }
   /**
    * 감속 계획: 현재 각도 theta0(°), 각속도 omega0(°/s) 에서 출발해 targetCardId 칸 중앙에
-   * 정확히 0°/s 로 멎는다. c = ω₀T/D 가 2.85 를 넘으면(단조 조건 c≤3 여유) 바퀴 수를 늘린다.
+   * 정확히 0°/s 로 멎는다. c = ω₀T/D 는 [1.55, 2.85] 로 맞춘다.
+   *   · c > 2.85(너무 빠름/짧음): 바퀴 수를 늘려 c↓ (단조 조건 c≤3 여유)
+   *   · c < 1.55(너무 느림/김): 바퀴 수를 줄여 c↑ (기본 4→3바퀴 유지, reduced-motion 이면 1바퀴까지)
+   *   · c ∈ [1.55, 3) 이면 가속도 p''(s) = 6(c-2)s + 2(3-2c) < 0 ∀s — 감속 초반 속도가 붙는 구간 없이
+   *     처음부터 끝까지 각속도가 단조 감소하고 마지막에 0°/s 로 “탁” 멎는다.
    */
-  function planDecel(theta0, omega0, targetCardId, durMs) {
+  function planDecel(theta0, omega0, targetCardId, durMs, minTurns) {
     var idx = cardIndex(targetCardId);
     if (idx < 0) idx = 0;
     var center = idx * WHEEL_SEG + WHEEL_SEG / 2;
@@ -355,15 +359,23 @@
     var delta = mod360(desiredMod - mod360(theta0));
     var dur = Math.max(1, num(durMs, DECEL_MS));
     var w0 = Math.max(0, num(omega0, SPIN_SPEED));
-    var turns = DECEL_TURNS;
+    var loTurns = Math.max(1, Math.floor(num(minTurns, 3)));
+    var C_MIN = 1.55, C_MAX = 2.85;
+    var turns = Math.max(DECEL_TURNS, loTurns);
     var dist = turns * 360 + delta;
     var c = w0 * (dur / 1000) / dist;
-    while (c > 2.85 && turns < 64) {
+    while (c > C_MAX && turns < 64) {
       turns++;
       dist = turns * 360 + delta;
       c = w0 * (dur / 1000) / dist;
     }
-    if (c > 3) { c = 3; dur = (3 * dist) / w0 * 1000; }
+    while (c < C_MIN && turns > loTurns) {
+      turns--;
+      dist = turns * 360 + delta;
+      c = w0 * (dur / 1000) / dist;
+    }
+    if (w0 > 0 && c < C_MIN) { dur = C_MIN * dist / w0 * 1000; c = C_MIN; }
+    if (c > 3) { c = 3; dur = 3 * dist / Math.max(w0, 1e-9) * 1000; }
     var target = theta0 + dist;
     return {
       index: idx, turns: turns, delta: delta, dist: dist, target: target, targetMod: desiredMod,
@@ -795,7 +807,8 @@
           if (sess.state === "waiting_claim" && sess.waitRes) {
             // 응답이 도착한 '이 프레임'의 θ₀ · ω₀ 를 그대로 이어받아 감속 시작(각도 점프 0)
             var res = sess.waitRes; sess.waitRes = null;
-            var pl = planDecel(sess.rot, sess.speed, res.result.card, opts.reducedMotion ? REDUCED_DECEL_MS : DECEL_MS);
+            var pl = planDecel(sess.rot, sess.speed, res.result.card,
+              opts.reducedMotion ? REDUCED_DECEL_MS : DECEL_MS, opts.reducedMotion ? 1 : 3);
             sess.decel = {
               from: sess.rot, dist: pl.dist, target: pl.target, start: ts, dur: pl.dur,
               c: pl.c, omega0: pl.omega0, turns: pl.turns, index: pl.index
