@@ -255,6 +255,7 @@
   background: rgba(109, 75, 224, 0.08);
 }
 .hyp-btn.stop {
+  position: relative;
   max-width: 190px;
   margin: 0 auto;
   min-height: 60px;
@@ -263,9 +264,20 @@
   color: #fff;
   background: linear-gradient(135deg, #ff4769 0%, #e0308b 55%, #b02bc4 100%);
   box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35);
-  animation: hyp-pulse 1.15s ease-in-out infinite;
 }
-.hyp-btn.stop:disabled { animation: none; }
+/* 펄스는 box-shadow 대신 합성 가능한 링(transform·opacity)으로 — 룰렛 회전 동안 메인스레드 페인트 최소화 */
+.hyp-btn.stop::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 210, 74, 0.8);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: hyp-ping 1.15s ease-out infinite;
+}
+.hyp-btn.stop:disabled::after { animation: none; opacity: 0; }
 
 /* ── 룰렛 화면 ── */
 .hyp-roulette-head {
@@ -285,13 +297,20 @@
   width: min(78vw, 312px);
   aspect-ratio: 1 / 1;
   margin: 2px auto 12px;
-  filter: drop-shadow(0 16px 22px rgba(69, 34, 130, 0.25));
+  border-radius: 50%;
+  /* filter: drop-shadow 는 회전하는 자식 캔버스 때문에 매 프레임 재래스터화된다 → 정적 box-shadow 로 대체 */
+  box-shadow: 0 16px 22px rgba(69, 34, 130, 0.25);
 }
 .hyp-wheel-canvas {
   width: 100%;
   height: 100%;
   display: block;
   border-radius: 50%;
+  /* 정지 바퀴 비트맵을 CSS transform 으로만 회전 → GPU 합성 레이어(매 프레임 캔버스 재그리기 없음) */
+  transform: translate3d(0, 0, 0) rotate(0deg);
+  will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 .hyp-pointer {
   position: absolute;
@@ -306,8 +325,8 @@
   filter: drop-shadow(0 3px 2px rgba(40, 20, 80, 0.45));
   z-index: 3;
   transform-origin: 50% 0;
+  will-change: transform;
 }
-.hyp-pointer.tick { animation: hyp-tick 0.28s ease; }
 .hyp-wheel-hub {
   position: absolute;
   top: 50%;
@@ -444,17 +463,15 @@
   0%, 100% { box-shadow: 0 6px 16px rgba(109, 75, 224, 0.28), 0 0 0 0 rgba(255, 210, 74, 0.55); }
   50% { box-shadow: 0 8px 20px rgba(194, 75, 214, 0.42), 0 0 0 7px rgba(255, 210, 74, 0); }
 }
-@keyframes hyp-pulse {
-  0%, 100% { box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 0 0 0 rgba(255, 210, 74, 0.55); }
-  50% { box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 0 0 10px rgba(255, 210, 74, 0); }
+@keyframes hyp-ping {
+  0% { transform: scale(1); opacity: 0.75; }
+  70%, 100% { transform: scale(1.22); opacity: 0; }
 }
-@keyframes hyp-tick {
-  0% { transform: rotate(0deg); }
-  40% { transform: rotate(14deg); }
-  100% { transform: rotate(0deg); }
-}
+/* 룰렛 오버레이가 떠 있는 동안 배경의 무한 box-shadow 펄스(has-pending)를 멈춰 backdrop-blur 재계산을 막는다 */
+.hyp-overlay-open .hyp-check-btn.has-pending { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .hyp-check-btn.has-pending, .hyp-btn.stop { animation: none; }
+  .hyp-check-btn.has-pending { animation: none; }
+  .hyp-btn.stop::after { animation: none; opacity: 0; }
   .hyp-panel { animation: none; }
   .hyp-overlay { animation: none; }
 }

@@ -10,6 +10,10 @@
  *          한쪽 시즌만 미완성이면 그 시즌 70% · 아니면 50/50)로 1조각을 추첨하고
  *          RSA-2048(RS256 · prev_hash 체인) 영수증으로 결과를 확정한다.
  *      → 클라이언트 룰렛은 서버가 확정한 칸(result.card)으로 정확히 감속 정지한다.
+ *        · 단일 rAF + performance.now() 상태머신: idle → spinning → waiting_claim(등속 유지)
+ *          → decelerating(C¹ 연속 3차 Hermite 감속 · 시작 각속도 ω₀ 를 그대로 이어받아 0°/s 로 정지)
+ *          → landed. 바퀴는 한 번만 그려 CSS transform(GPU 합성)으로 회전하고, 칸 경계를 지날 때마다
+ *          포인터가 스프링으로 살짝 튕겼다 돌아온다.
  *      → `Poca` 저장소(study_lab_poca_v1 v2)에 서버 확정 카드를 반영(같은 poca_code 는 1회만).
  *   4) 100점 시험당 2조각 → 1/2, 2/2 두 번 룰렛 STOP. 2/2 가 끝나면 부모님
  *      /study/admin 감사 로그 문구 "HYP 영어 100점 보상 - {시험명} ({영역}) · 포카 2조각".
@@ -28,8 +32,13 @@
   var DEFAULT_API = "http://151.145.74.100:5000/study/reward/hyp";
   var WHEEL_SEG = 360 / 10;
   var SPIN_SPEED = 780;          // °/s (룰렛 기본 회전 속도)
-  var DECEL_TURNS = 4;           // STOP 후 추가 회전 수
+  var DECEL_TURNS = 4;           // STOP 후 추가 회전 수(최소)
   var DECEL_MS = 3200;           // 감속 정지 시간(ms)
+  var REDUCED_DECEL_MS = 650;    // prefers-reduced-motion 감속 시간(ms)
+  var POINTER_KICK = 500;        // 칸 경계 통과 1회당 포인터 임펄스(°/s) — 스프링이 반주기 안에 되돌아오는 크기
+  var POINTER_WN = 65;           // 포인터 스프링 고유진동수(rad/s) — 경계 간격(≈46ms)과 반주기가 비슷해 한 번씩 튕겨 돌아온다
+  var POINTER_ZETA = 0.3;        // 포인터 스프링 감쇠비(가볍게 한 번 오버슈트 후 정지)
+  var POINTER_MAX = 9;           // 포인터 최대 꺾임(°)
 
   var MEMBERS = [
     { id: "beomgyu", name: "범규", grade: "N", cls: "n", prob: 40, c1: "#7cc4a0", c2: "#2f8f6a" },
@@ -316,7 +325,51 @@
     var dist = DECEL_TURNS * 360 + delta;
     return { index: idx, dist: dist, target: currentRot + dist, targetMod: desiredMod };
   }
-  function easeOutQuad(p) { return 1 - (1 - p) * (1 - p); }
+  function easeOutQuad(p) { return 1 - (1 - p) * (1 - p); }   // (이전 감속 곡선 · 호환용)
+  /**
+   * C¹ 연속 감속 곡선 (정규화 시간 s∈[0,1])
+   *   p(s) = (c-2)s³ + (3-2c)s² + c·s      [p(0)=0, p(1)=1, p'(0)=c, p'(1)=0]
+   *   c = ω₀·T / D  (감속 시작 각속도 ω₀ 를 그대로 이어받는 초기 기울기)
+   *   0 ≤ c ≤ 3 이면 p'(s) = (1-s)(c - 3(c-2)s) ≥ 0 → 단조 증가(역주행 0)
+   * c=2 면 easeOutQuad, c=3 이면 easeOutCubic 와 같아진다.
+   */
+  function hermitePos(s, c) {
+    if (s <= 0) return 0;
+    if (s >= 1) return 1;
+    return ((c - 2) * s + (3 - 2 * c)) * s * s + c * s;
+  }
+  function hermiteVel(s, c) {   // p'(s) · c 로 정규화된 각속도 비
+    if (s <= 0) return c;
+    if (s >= 1) return 0;
+    return (1 - s) * (c - 3 * (c - 2) * s);
+  }
+  /**
+   * 감속 계획: 현재 각도 theta0(°), 각속도 omega0(°/s) 에서 출발해 targetCardId 칸 중앙에
+   * 정확히 0°/s 로 멎는다. c = ω₀T/D 가 2.85 를 넘으면(단조 조건 c≤3 여유) 바퀴 수를 늘린다.
+   */
+  function planDecel(theta0, omega0, targetCardId, durMs) {
+    var idx = cardIndex(targetCardId);
+    if (idx < 0) idx = 0;
+    var center = idx * WHEEL_SEG + WHEEL_SEG / 2;
+    var desiredMod = mod360(-center);
+    var delta = mod360(desiredMod - mod360(theta0));
+    var dur = Math.max(1, num(durMs, DECEL_MS));
+    var w0 = Math.max(0, num(omega0, SPIN_SPEED));
+    var turns = DECEL_TURNS;
+    var dist = turns * 360 + delta;
+    var c = w0 * (dur / 1000) / dist;
+    while (c > 2.85 && turns < 64) {
+      turns++;
+      dist = turns * 360 + delta;
+      c = w0 * (dur / 1000) / dist;
+    }
+    if (c > 3) { c = 3; dur = (3 * dist) / w0 * 1000; }
+    var target = theta0 + dist;
+    return {
+      index: idx, turns: turns, delta: delta, dist: dist, target: target, targetMod: desiredMod,
+      dur: dur, omega0: w0, c: c, theta0: theta0
+    };
+  }
 
   /* ────────────────────────────────────────────── 폭죽 (canvas confetti) ── */
   function startConfetti(canvas, opts) {
@@ -403,7 +456,7 @@
   /* ────────────────────────────────────────────── 룰렛 캔버스 그리기 ── */
   function drawWheel(canvas, rotDeg) {
     if (!canvas || !canvas.getContext) return;
-    var dpr = Math.min(2, root.devicePixelRatio || 1);
+    var dpr = Math.min(3, root.devicePixelRatio || 1);
     var cssSize = canvas.clientWidth || canvas.parentNode && canvas.parentNode.clientWidth || 300;
     var px = Math.max(1, Math.floor(cssSize * dpr));
     if (canvas.width !== px || canvas.height !== px) { canvas.width = px; canvas.height = px; }
@@ -572,6 +625,7 @@
       if (inst.stopConfetti) { try { inst.stopConfetti(); } catch (e) { /* */ } inst.stopConfetti = null; }
       if (inst.overlay && inst.overlay.parentNode) inst.overlay.parentNode.removeChild(inst.overlay);
       inst.overlay = null; inst.session = null;
+      try { document.documentElement.classList.remove("hyp-overlay-open"); } catch (e) { /* */ }
     }
     inst.close = closeOverlay;
 
@@ -583,6 +637,7 @@
       wrap.setAttribute("aria-modal", "true");
       wrap.innerHTML = html;
       document.body.appendChild(wrap);
+      try { document.documentElement.classList.add("hyp-overlay-open"); } catch (e) { /* */ }
       inst.overlay = wrap;
       return wrap;
     }
@@ -662,8 +717,11 @@
       var closeBtn = wrap.querySelector('[data-hyp="close"]');
       var sess = {
         item: item, total: total, slot: slotNow, claimId: newClaimId(), claimRes: null,
-        mode: "spin", waiting: false, rot: Math.random() * 360, speed: SPIN_SPEED,
-        lastTs: 0, decel: null, wrap: wrap
+        // 단일 상태머신: idle → spinning → waiting_claim → decelerating → landed
+        state: "idle", rot: Math.random() * 360, speed: SPIN_SPEED, speedNow: 0,
+        spinFrom: 0, spinStart: 0, waitRes: null, decel: null, wheelReady: false,
+        pointer: { angle: 0, vel: 0, lastBoundary: 0, ready: false, css: "" },
+        lastTs: 0, wrap: wrap
       };
       inst.session = sess;
       function setHint(text, isErr) {
@@ -674,50 +732,116 @@
         if (!closeBtn) return;
         closeBtn.disabled = !on;
       }
+      // 바퀴는 한 번만 고해상도로 그려 두고(정지 바퀴 베이크), 회전은 CSS transform(GPU 합성)으로만.
+      function bakeWheel() {
+        if (!canvas) return;
+        drawWheel(canvas, 0);
+        sess.wheelReady = true;
+      }
+      function applyWheel(rot) {
+        if (!canvas) return;
+        canvas.style.transform = "translate3d(0,0,0) rotate(" + rot.toFixed(3) + "deg)";
+      }
+      function kickPointer(speed) {
+        var p = sess.pointer;
+        var ratio = Math.max(0, Math.min(1.25, Math.abs(speed) / SPIN_SPEED));
+        p.vel += POINTER_KICK * Math.pow(Math.min(1.25, Math.max(0.5, ratio)), 0.6);
+      }
+      function updatePointer(dt) {
+        if (!pointer) return;
+        var p = sess.pointer;
+        var boundary = Math.floor(sess.rot / WHEEL_SEG);
+        if (!p.ready) { p.ready = true; p.lastBoundary = boundary; }
+        else if (boundary !== p.lastBoundary) {
+          var crossed = Math.min(4, Math.abs(boundary - p.lastBoundary));
+          var curW = (sess.state === "decelerating" && sess.decel) ? sess.speedNow : sess.speed;
+          for (var k = 0; k < crossed; k++) kickPointer(curW);
+          p.lastBoundary = boundary;
+        }
+        if (dt > 0 && (p.angle !== 0 || p.vel !== 0)) {
+          var sub = Math.max(1, Math.ceil(dt / 0.008));
+          var h = dt / sub;
+          for (var j = 0; j < sub; j++) {
+            var acc = -POINTER_WN * POINTER_WN * p.angle - 2 * POINTER_ZETA * POINTER_WN * p.vel;
+            p.vel += acc * h;
+            p.angle += p.vel * h;
+          }
+          if (p.angle > POINTER_MAX) { p.angle = POINTER_MAX; if (p.vel > 0) p.vel = 0; }
+          if (p.angle < -POINTER_MAX) { p.angle = -POINTER_MAX; if (p.vel < 0) p.vel = 0; }
+          if (Math.abs(p.angle) < 0.02 && Math.abs(p.vel) < 0.5) { p.angle = 0; p.vel = 0; }
+        }
+        // 바퀴 위쪽 표면은 시계방향 회전 시 오른쪽으로 지나간다 → 포인터 끝이 오른쪽으로 밀리도록 -angle
+        var css = "rotate(" + (-p.angle).toFixed(2) + "deg)";
+        if (css !== p.css) { p.css = css; pointer.style.transform = css; }
+      }
       function frame(ts) {
         if (inst.session !== sess) return;
+        inst.raf = 0;
         if (!sess.lastTs) sess.lastTs = ts;
-        var dt = Math.min(50, ts - sess.lastTs);
+        var dt = Math.max(0, Math.min(0.05, (ts - sess.lastTs) / 1000));
         sess.lastTs = ts;
-        if (sess.mode === "spin") {
-          sess.rot += sess.speed * (dt / 1000);
-          drawWheel(canvas, sess.rot);
-          inst.raf = root.requestAnimationFrame(frame);
-          return;
+
+        if (sess.state === "idle") {
+          if (!sess.wheelReady) bakeWheel();     // 레이아웃 후 첫 프레임: 정지 바퀴 1회 렌더
+          sess.state = "spinning";
+          sess.spinFrom = sess.rot;
+          sess.spinStart = ts;
         }
-        if (sess.mode === "decel") {
-          var d = sess.decel;
-          var t = Math.min(1, (ts - d.start) / d.dur);
-          sess.rot = d.from + d.dist * easeOutQuad(t);
-          drawWheel(canvas, sess.rot);
-          if (t >= 1) {
-            sess.rot = d.target;
-            drawWheel(canvas, sess.rot);
-            sess.mode = "landed";
-            try { pointer.classList.remove("tick"); void pointer.offsetWidth; pointer.classList.add("tick"); } catch (e) { /* */ }
-            onLanded(sess, sess.claimRes);
-            return;
+
+        if (sess.state === "spinning" || sess.state === "waiting_claim") {
+          // 절대 시간 등속 법칙 — 프레임이 늦어도(dropped frame) 각속도가 바뀌지 않는다.
+          sess.rot = sess.spinFrom + sess.speed * ((ts - sess.spinStart) / 1000);
+          sess.speedNow = sess.speed;
+          if (sess.state === "waiting_claim" && sess.waitRes) {
+            // 응답이 도착한 '이 프레임'의 θ₀ · ω₀ 를 그대로 이어받아 감속 시작(각도 점프 0)
+            var res = sess.waitRes; sess.waitRes = null;
+            var pl = planDecel(sess.rot, sess.speed, res.result.card, opts.reducedMotion ? REDUCED_DECEL_MS : DECEL_MS);
+            sess.decel = {
+              from: sess.rot, dist: pl.dist, target: pl.target, start: ts, dur: pl.dur,
+              c: pl.c, omega0: pl.omega0, turns: pl.turns, index: pl.index
+            };
+            sess.state = "decelerating";
           }
-          inst.raf = root.requestAnimationFrame(frame);
+        } else if (sess.state === "decelerating") {
+          var d = sess.decel;
+          var s = (ts - d.start) / d.dur;
+          if (s >= 1) {
+            sess.rot = d.target;
+            sess.speedNow = 0;
+          } else if (s <= 0) {
+            sess.rot = d.from;
+            sess.speedNow = d.omega0;
+          } else {
+            sess.rot = d.from + d.dist * hermitePos(s, d.c);
+            sess.speedNow = (d.dist / (d.dur / 1000)) * hermiteVel(s, d.c);
+          }
+        }
+
+        applyWheel(sess.rot);
+        updatePointer(dt);
+
+        if (sess.state === "decelerating" && (ts - sess.decel.start) >= sess.decel.dur) {
+          sess.state = "landed";
+          onLanded(sess, sess.claimRes);
           return;
         }
-      }
-      // 초기 그리기(레이아웃 후 크기 측정)
-      root.requestAnimationFrame(function () {
-        if (inst.session !== sess) return;
-        drawWheel(canvas, sess.rot);
-        sess.lastTs = 0;
         inst.raf = root.requestAnimationFrame(frame);
-      });
+      }
+      // 첫 프레임 예약(레이아웃 후 크기 측정 → bakeWheel → 등속 회전)
+      inst.raf = root.requestAnimationFrame(frame);
       root.addEventListener("resize", function onResize() {
         if (inst.session !== sess) { root.removeEventListener("resize", onResize); return; }
-        drawWheel(canvas, sess.rot);
+        sess.wheelReady = false;
+        bakeWheel();
+        applyWheel(sess.rot);
       });
 
-      bindClose(wrap, '[data-hyp="close"]', function () { return !sess.waiting && sess.mode !== "decel"; });
+      bindClose(wrap, '[data-hyp="close"]', function () {
+        return sess.state === "idle" || sess.state === "spinning";
+      });
       stopBtn.addEventListener("click", function () {
-        if (sess.waiting || sess.mode !== "spin") return;
-        sess.waiting = true;
+        if (sess.state !== "spinning") return;
+        sess.state = "waiting_claim";
         stopBtn.disabled = true;
         stopBtn.textContent = "⏳ 결과 확인 중...";
         setHint("서버가 오라클 RSA-2048 서명으로 결과를 확정하는 중...", false);
@@ -728,27 +852,22 @@
           poca_pieces: getPocaPieces()
         };
         api.claim(payload).then(function (res) {
-          sess.waiting = false;
+          if (inst.session !== sess || sess.state !== "waiting_claim") return;
           if (!res || !res.ok || !res.result || !res.result.card) {
+            // 결과 없음 → 등속 회전 그대로 이어감(같은 등속 법칙 · 각도 점프 없음)
+            sess.state = "spinning";
             stopBtn.disabled = false; stopBtn.textContent = "⏹ 다시 STOP";
             setHint("결과를 받지 못했어요. 다시 STOP 을 눌러 주세요.", true);
             setCloseEnabled(true);
             return;
           }
           sess.claimRes = res;
+          sess.waitRes = res;          // 다음 rAF 프레임에서 그 프레임 시각 기준으로 감속 시작
           stopBtn.textContent = "⏹ STOP!";
           setHint("STOP! 🎴 서버가 확정한 칸으로 감속 중...", false);
-          var cur = sess.rot;
-          var tr = targetRotation(cur, res.result.card);
-          sess.mode = "decel";
-          sess.decel = {
-            from: cur, dist: tr.dist, target: tr.target,
-            start: performance.now(), dur: opts.reducedMotion ? 650 : DECEL_MS
-          };
-          // 즉시 프레임 시작(이미 돌고 있으면 다음 프레임부터 적용)
-          sess.lastTs = 0;
         }).catch(function (err) {
-          sess.waiting = false;
+          if (inst.session !== sess || sess.state !== "waiting_claim") return;
+          sess.state = "spinning";
           if (err && err.status === 409 && err.data && err.data.complete) {
             setHint("이미 두 조각을 모두 받았어요. 🎉", false);
             stopBtn.disabled = true;
@@ -859,7 +978,7 @@
       if (!inst.overlay) return;
       if (ev.key === "Escape" || ev.key === "Esc") {
         var sess = inst.session;
-        if (sess && (sess.waiting || sess.mode === "decel")) return;
+        if (sess && (sess.state === "waiting_claim" || sess.state === "decelerating")) return;
         closeOverlay();
       }
     });
@@ -872,7 +991,7 @@
   }
 
   root.HypRoulette = {
-    version: "2026.12.21.2",
+    version: "2026.12.21.3",
     mount: mount,
     applyCardToPoca: applyCardToPoca,
     targetRotation: targetRotation,
@@ -885,6 +1004,7 @@
     WHEEL_SEG: WHEEL_SEG,
     _test: {
       mod360: mod360, easeOutQuad: easeOutQuad, cardIndex: cardIndex,
+      hermitePos: hermitePos, hermiteVel: hermiteVel, planDecel: planDecel,
       normalizePoca: normalizePoca, getPocaPieces: getPocaPieces
     }
   };
