@@ -81,6 +81,19 @@
   function prefersReducedMotion() {
     try { return !!(root.matchMedia && root.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (e) { return false; }
   }
+  /**
+   * 학습지원 앱 WebView 는 https 페이지에서 http 오라클로 보내는 fetch(active mixed content)를
+   * v1.5.4 부터 허용한다. 그보다 오래된 앱이면 실패 원인이 "잠시 뒤 재시도"가 아니므로 안내를 붙인다.
+   */
+  function oldAppHint() {
+    try {
+      var m = /StudySupport\/(\d+)\.(\d+)\.(\d+)/.exec((root.navigator && root.navigator.userAgent) || "");
+      if (!m) return "";
+      var a = [+m[1], +m[2], +m[3]];
+      var ok = (a[0] > 1) || (a[0] === 1 && (a[1] > 5 || (a[1] === 5 && a[2] >= 4)));
+      return ok ? "" : " 학습지원 앱을 v1.5.4 이상으로 업데이트해 주세요.";
+    } catch (e) { return ""; }
+  }
 
   /* ────────────────────────────────────────────── 포카 저장소 (poca.js v2 와 동일 스키마) ── */
   function normalizePoca(raw) {
@@ -543,7 +556,9 @@
         return data;
       }).catch(function (err) {
         inst.busy = false; btn.disabled = false;
-        setNote((err && err.message) || "HYP 확인 서버에 연결하지 못했어요.", "err");
+        var msg = (err && err.message) || "HYP 확인 서버에 연결하지 못했어요.";
+        if (err && !err.status) msg += oldAppHint();
+        setNote(msg, "err");
         throw err;
       });
     };
@@ -857,7 +872,7 @@
   }
 
   root.HypRoulette = {
-    version: "2026.12.21.1",
+    version: "2026.12.21.2",
     mount: mount,
     applyCardToPoca: applyCardToPoca,
     targetRotation: targetRotation,

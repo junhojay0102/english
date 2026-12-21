@@ -4,10 +4,12 @@
  */
 .hyp-entry {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px 10px;
-  flex-wrap: wrap;
-  margin: 10px 0 2px;
+  justify-content: center;
+  gap: 8px;
+  margin: 10px auto 2px;
+  text-align: center;
 }
 .hyp-check-btn {
   position: relative;
@@ -53,11 +55,17 @@
 }
 .hyp-check-badge[hidden] { display: none; }
 .hyp-check-note {
-  flex: 1 1 160px;
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 320px;
+  margin: 0 auto;
   min-height: 1.2em;
+  text-align: center;
   font-size: 12px;
   line-height: 1.4;
   color: #7a6a55;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 .hyp-check-note.ok { color: #1f7a4d; font-weight: 700; }
 .hyp-check-note.err { color: #b23a48; font-weight: 700; }
