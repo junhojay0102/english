@@ -746,8 +746,240 @@
     };
   })();
 
+  /* ── 🔒 엄격 검증 타이머 코어 ────────────────────────────────────────
+   *  브라우저(reward.js)와 Node 단위 테스트(qa/sync.test.js)가 같은 코드를 쓰도록 분리했다.
+   *  english/vocab.js 의 TimeReward 도 같은 코어(createStrictTimerCore)를 쓴다.
+   *  opts: { key, storage, now, isVisible, isStudyContext, isKoreanContext }
+   * ─────────────────────────────────────────────────────────────────── */
+  function createStrictTimerCore(opts) {
+    opts = opts || {};
+    var coreKey = opts.key || "study_lab_time_v1";
+    var TICK_MS_C = 5000;
+    var MAX_TICK_MS = 15000;                    // 절전·탭 정지 뒤 한 번에 많이 더하지 않도록
+    var IDLE_CAP_MS = 90 * 1000;                // 무입력 90초 컷 (기존 5분 → 90초)
+    var PENDING_CAP_MS = 180 * 1000;            // 기본 인정 버퍼 상한 180초 (과학·국어 객관식·영어)
+    var PENDING_CAP_KOREAN_MS = 240 * 1000;     // 국어 비문학 지문/서술형 화면 상한 240초
+    var MARK_THROTTLE_MS = 800;
+    var PROOF_VERSION = 2;
+    var nowFn = opts.now || function () { return Date.now(); };
+    var isVisibleFn = opts.isVisible || function () { return true; };
+    var isStudyFn = opts.isStudyContext || function () { return true; };
+    var isKoreanFn = opts.isKoreanContext || function () { return false; };
+    var store = opts.storage || null;
+
+    var pendingMs = 0;        // 실제 풀이 액션이 있을 때만 확정할 임시 버퍼(영속 저장 안 함)
+    var discardCarryMs = 0;   // 1초 미만 폐기분 이월
+    var lastTick = nowFn();
+    var lastMarkAt = 0;
+    var st = load();
+
+    function defaultProof() {
+      return {
+        sci_actions: 0, kor_actions: 0, vocab_actions: 0,
+        discarded_seconds: 0, discarded_events: 0, last_action_at: 0,
+        idle_cap_s: IDLE_CAP_MS / 1000, version: PROOF_VERSION
+      };
+    }
+    function normalizeProof(raw) {
+      var p = defaultProof();
+      if (raw && typeof raw === "object") {
+        p.sci_actions = Math.max(0, Math.floor(Number(raw.sci_actions) || 0));
+        p.kor_actions = Math.max(0, Math.floor(Number(raw.kor_actions) || 0));
+        p.vocab_actions = Math.max(0, Math.floor(Number(raw.vocab_actions) || 0));
+        p.discarded_seconds = Math.max(0, Math.floor(Number(raw.discarded_seconds) || 0));
+        p.discarded_events = Math.max(0, Math.floor(Number(raw.discarded_events) || 0));
+        p.last_action_at = Math.max(0, Math.floor(Number(raw.last_action_at) || 0));
+      }
+      p.idle_cap_s = IDLE_CAP_MS / 1000;
+      p.version = PROOF_VERSION;
+      return p;
+    }
+    function defaults() {
+      return {
+        v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0,
+        last_active: 0, updated_at: 0, proof: defaultProof()
+      };
+    }
+    function normalizeState(raw) {
+      var d = defaults();
+      if (raw && typeof raw === "object") {
+        d.total_seconds = Math.max(0, Math.floor(Number(raw.total_seconds) || 0));
+        d.bucket_seconds = Math.min(d.total_seconds, Math.max(0, Math.floor(Number(raw.bucket_seconds) || 0)));
+        d.reset_seq = Math.max(0, Math.floor(Number(raw.reset_seq) || 0));
+        d.spent_seq = Math.max(0, Math.floor(Number(raw.spent_seq) || 0));
+        d.last_active = Math.max(0, Math.floor(Number(raw.last_active) || 0));
+        d.updated_at = Math.max(0, Math.floor(Number(raw.updated_at) || 0));
+        d.proof = normalizeProof(raw.proof);
+      }
+      return d;
+    }
+    function load() {
+      var raw = null;
+      try { raw = store ? JSON.parse(store.getItem(coreKey) || "null") : null; } catch (e) { raw = null; }
+      return normalizeState(raw);
+    }
+    function save() {
+      st.updated_at = nowFn();
+      try { if (store) store.setItem(coreKey, JSON.stringify(st)); } catch (e) { /* 저장소 차단 → 메모리 유지 */ }
+    }
+    function clone(v) { return JSON.parse(JSON.stringify(v)); }
+    function getState() { return clone(st); }
+    function reload() {
+      /* 동기화 반영으로 localStorage 가 바뀌어도 진행 중인 입력 신선도(last_active)와
+         아직 확정하지 않은 버퍼(pendingMs)는 유지한다. */
+      var l = load();
+      l.last_active = Math.max(l.last_active, st.last_active);
+      st = l;
+    }
+    function pendingCapMs() { return isKoreanFn() ? PENDING_CAP_KOREAN_MS : PENDING_CAP_MS; }
+    function addDiscarded(ms) {
+      if (!(ms > 0)) return;
+      discardCarryMs += ms;
+      var sec = Math.floor(discardCarryMs / 1000);
+      discardCarryMs -= sec * 1000;
+      if (sec > 0) st.proof.discarded_seconds += sec;
+      st.proof.discarded_events += 1;
+    }
+    function discardPending() {
+      if (pendingMs <= 0) return false;
+      addDiscarded(pendingMs);
+      pendingMs = 0;
+      save();
+      return true;
+    }
+    /* 흐르는 시간을 pending 버퍼에 모은다. 확정(total/bucket)은 절대 여기서 하지 않는다. */
+    function accrue(allowHidden) {
+      var now = nowFn();
+      if (!allowHidden && !isVisibleFn()) { lastTick = now; return false; }
+      if (!isStudyFn()) { lastTick = now; return discardPending(); }
+      if (now - st.last_active > IDLE_CAP_MS) { lastTick = now; return discardPending(); }
+      var delta = Math.min(Math.max(0, now - lastTick), MAX_TICK_MS);
+      lastTick = now;
+      if (delta <= 0) return false;
+      pendingMs += delta;
+      var cap = pendingCapMs();
+      if (pendingMs > cap) {
+        var excess = pendingMs - cap;
+        pendingMs = cap;
+        addDiscarded(excess);
+        save();
+        return true;
+      }
+      return false;
+    }
+    function tick() { return accrue(false); }
+    function resume() { lastTick = nowFn(); }
+    /* 화면 숨김·탭 이탈(pagehide·visibilitychange hidden): 마지막으로 흐른 시간까지 버퍼에 모은 뒤
+       풀이 액션이 없었으므로 전량 폐기하고 discarded_seconds 에 기록한다. */
+    function onHide() {
+      var now = nowFn();
+      var delta = Math.min(Math.max(0, now - lastTick), MAX_TICK_MS);
+      lastTick = now;
+      if (delta > 0 && isStudyFn() && now - st.last_active <= IDLE_CAP_MS) {
+        pendingMs += delta;
+        var cap = pendingCapMs();
+        if (pendingMs > cap) {
+          var excess = pendingMs - cap;
+          pendingMs = cap;
+          addDiscarded(excess);
+        }
+      }
+      var discarded = discardPending();
+      if (!discarded && delta > 0) {
+        /* 버퍼 폐기는 없었지만 상한 초과분만 폐기된 경우 저장 */
+        save();
+      }
+      return discarded;
+    }
+    function markActive() {
+      var now = nowFn();
+      if (now - lastMarkAt < MARK_THROTTLE_MS) return;
+      lastMarkAt = now;
+      st.last_active = now;
+    }
+    /* 🎯 진짜 풀이 액션: 지금까지 pending 버퍼를 확정(total_seconds·bucket_seconds)하고
+       해당 과목의 액션 카운터를 +1 한다. meta.count === false 면 시간만 확정하고 카운터는 건너뛴다
+       (서술형 타이핑 중 5초마다 버퍼만 커밋할 때 사용). */
+    function noteStudyAction(kind, meta) {
+      var now = nowFn();
+      accrue(false);
+      var sec = Math.floor(pendingMs / 1000);
+      var saved = false;
+      if (sec > 0) {
+        pendingMs -= sec * 1000;
+        st.total_seconds += sec;
+        st.bucket_seconds = Math.min(st.total_seconds, st.bucket_seconds + sec);
+        saved = true;
+      }
+      var k = String(kind || "").toLowerCase();
+      var counterKey = "";
+      if (k === "sci") counterKey = "sci_actions";
+      else if (k === "kor" || k === "korean") counterKey = "kor_actions";
+      else if (k === "vocab" || k === "vocab_actions" || k === "word" || k === "eng" || k === "english") counterKey = "vocab_actions";
+      if (!counterKey) return { ok: false, committed_seconds: sec, pending_ms: pendingMs };
+      var counted = !(meta && meta.count === false);
+      if (counted) {
+        st.proof[counterKey] += 1;
+        saved = true;
+      }
+      if (now > st.proof.last_action_at) {
+        st.proof.last_action_at = now;
+        saved = true;
+      }
+      if (saved) save();
+      return { ok: true, committed_seconds: sec, counter: counterKey, counted: counted, pending_ms: pendingMs };
+    }
+    /* 서버 상영관 → 공부 화면 복귀 링크(?bucket_reset=N&spent_seq=N) 처리 */
+    function applyResetParams(search) {
+      var p = null;
+      try { p = new URLSearchParams(search || ""); } catch (e) { p = null; }
+      if (!p) return { handled: false, changed: false, query: null };
+      var changed = false;
+      if (p.has("bucket_reset")) {
+        var n = Math.max(0, parseInt(p.get("bucket_reset"), 10) || 0);
+        if (n > st.reset_seq) { st.reset_seq = n; st.bucket_seconds = 0; changed = true; }
+        if (p.has("spent_seq")) {
+          var s1 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
+          if (s1 > st.spent_seq) { st.spent_seq = s1; changed = true; }
+        } else if (n > st.spent_seq) { st.spent_seq = n; changed = true; }
+        p.delete("bucket_reset");
+        p.delete("spent_seq");
+      } else if (p.has("spent_seq")) {
+        var s2 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
+        if (s2 > st.spent_seq) { st.spent_seq = s2; changed = true; }
+        p.delete("spent_seq");
+      } else {
+        return { handled: false, changed: false, query: null };
+      }
+      if (changed) save();
+      var qs = "";
+      try { qs = p.toString(); } catch (e) { qs = ""; }
+      return { handled: true, changed: changed, query: qs };
+    }
+
+    return {
+      KEY: coreKey, TICK_MS: TICK_MS_C, MAX_TICK_MS: MAX_TICK_MS,
+      IDLE_CAP_MS: IDLE_CAP_MS, IDLE_CAP_S: IDLE_CAP_MS / 1000,
+      PENDING_CAP_MS: PENDING_CAP_MS, PENDING_CAP_KOREAN_MS: PENDING_CAP_KOREAN_MS,
+      PROOF_VERSION: PROOF_VERSION,
+      getState: getState, reload: reload, save: save, clone: clone,
+      tick: tick, resume: resume, onHide: onHide, markActive: markActive,
+      noteStudyAction: noteStudyAction, applyResetParams: applyResetParams,
+      pendingSeconds: function () { return pendingMs / 1000; },
+      pendingCapSeconds: function () { return pendingCapMs() / 1000; },
+      normalizeState: normalizeState, defaultProof: defaultProof
+    };
+  }
+
+  var STRICT_TIMER_CONSTANTS = {
+    TICK_MS: 5000, MAX_TICK_MS: 15000,
+    IDLE_CAP_MS: 90 * 1000, IDLE_CAP_S: 90,
+    PENDING_CAP_MS: 180 * 1000, PENDING_CAP_KOREAN_MS: 240 * 1000,
+    PROOF_VERSION: 2
+  };
+
   /* Node 단위 테스트용 내보내기 (브라우저에서는 window.VocabCore) */
-  root.VocabCore = { FSRS: FSRS, Plan: Plan, Poca: Poca, _util: { clamp: clamp, parseDateStr: parseDateStr, dateStr: dateStr, dateTimeStr: dateTimeStr, startOfDay: startOfDay, validExamTime: validExamTime, normExamTime: normExamTime, parseExamStart: parseExamStart, fmtInterval: fmtInterval, levenshtein: levenshtein, shuffle: shuffle } };
+  root.VocabCore = { FSRS: FSRS, Plan: Plan, Poca: Poca, StrictTimer: { create: createStrictTimerCore, constants: STRICT_TIMER_CONSTANTS }, _util: { clamp: clamp, parseDateStr: parseDateStr, dateStr: dateStr, dateTimeStr: dateTimeStr, startOfDay: startOfDay, validExamTime: validExamTime, normExamTime: normExamTime, parseExamStart: parseExamStart, fmtInterval: fmtInterval, levenshtein: levenshtein, shuffle: shuffle } };
   if (typeof module !== "undefined" && module.exports) module.exports = root.VocabCore;
   if (typeof document === "undefined") return; // Node에서는 여기까지
 
@@ -762,84 +994,42 @@
 
   /* =====================================================================
    * 4.5 공부 시간 트래킹 + 🎬 자컨 상영관(공부 보상 시청권) — study-lab 과 같은 study_lab_time_v1 공유
-   *   · 단어 세션(플래시카드·퀴즈·빈칸·받아쓰기·깜빡이·모의시험)이 보이고 최근 5분 안에 입력이 있을 때만 5초 틱으로 센다.
+   *   · 🔒 엄격 검증(2026-12-21): 단어 세션(플래시카드·퀴즈·빈칸·받아쓰기·깜빡이·모의시험)이 보이고
+   *     무입력 90초 이내일 때 흐르는 시간은 pending 버퍼에 모으고, 실제 단어 채점(flashGrade·객관식 정답/오답·
+   *     빈칸·받아쓰기 제출·모의시험 응답)이 있을 때만 확정 적립한다(기본 상한 180초).
    *   · 서버 상영관 → 공부 화면 복귀 링크(?bucket_reset=N&spent_seq=N)로 저금통 0분 리셋을 적용한다.
    * ===================================================================== */
   const REWARD_URL = "http://151.145.74.100:5000/study/reward/";
   const TIME_KEY = "study_lab_time_v1";
   const TimeReward = (function () {
     const CARDS_PER_TICKET = 5, CARDS_TOTAL = 10;
-    const TICK_MS = 5000, MAX_TICK_MS = 15000, IDLE_CAP_MS = 5 * 60 * 1000, MARK_THROTTLE_MS = 800;
-    let carryMs = 0, lastMarkAt = 0;
-    let lastTick = Date.now();
-    let st = load();
-    function defaults() { return { v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0, last_active: 0, updated_at: 0 }; }
-    function load() {
-      let raw = null;
-      try { raw = JSON.parse(localStorage.getItem(TIME_KEY) || "null"); } catch (e) { raw = null; }
-      const d = defaults();
-      if (raw && typeof raw === "object") {
-        d.total_seconds = Math.max(0, Math.floor(Number(raw.total_seconds) || 0));
-        d.bucket_seconds = Math.min(d.total_seconds, Math.max(0, Math.floor(Number(raw.bucket_seconds) || 0)));
-        d.reset_seq = Math.max(0, Math.floor(Number(raw.reset_seq) || 0));
-        d.spent_seq = Math.max(0, Math.floor(Number(raw.spent_seq) || 0));
-        d.last_active = Math.max(0, Math.floor(Number(raw.last_active) || 0));
-        d.updated_at = Math.max(0, Math.floor(Number(raw.updated_at) || 0));
-      }
-      return d;
+    function studying() {
+      const v = App.ui && App.ui.view;
+      return v === "session" || v === "exam" || v === "blinker";
     }
-    function save() { st.updated_at = Date.now(); try { localStorage.setItem(TIME_KEY, JSON.stringify(st)); } catch (e) { /* 저장소 차단 */ } }
-    function studying() { const v = App.ui && App.ui.view; return v === "session" || v === "exam" || v === "blinker"; }
-    function commit(allowHidden) {
-      const now = Date.now();
-      const delta = Math.min(Math.max(0, now - lastTick), MAX_TICK_MS);
-      lastTick = now;
-      if (delta <= 0) return;
-      if (document.visibilityState && document.visibilityState !== "visible" && !allowHidden) return;
-      if (!studying()) return;
-      if (now - st.last_active > IDLE_CAP_MS) return;
-      carryMs += delta;
-      const sec = Math.floor(carryMs / 1000);
-      if (sec > 0) {
-        carryMs -= sec * 1000;
-        st.total_seconds += sec;
-        st.bucket_seconds = Math.min(st.total_seconds, st.bucket_seconds + sec);
-        save();
-      }
-    }
-    function markActive() { const now = Date.now(); if (now - lastMarkAt < MARK_THROTTLE_MS) return; lastMarkAt = now; st.last_active = now; }
+    const core = createStrictTimerCore({
+      key: TIME_KEY,
+      storage: (typeof localStorage !== "undefined" ? localStorage : null),
+      now: function () { return Date.now(); },
+      isVisible: function () { return !(document.visibilityState && document.visibilityState !== "visible"); },
+      isStudyContext: studying,
+      isKoreanContext: function () { return false; }
+    });
     function applyUrlParams() {
-      let p = null;
-      try { p = new URLSearchParams(location.search); } catch (e) { p = null; }
-      if (!p) return;
-      let changed = false;
-      if (p.has("bucket_reset")) {
-        const n = Math.max(0, parseInt(p.get("bucket_reset"), 10) || 0);
-        if (n > st.reset_seq) { st.reset_seq = n; st.bucket_seconds = 0; changed = true; }
-        if (p.has("spent_seq")) {
-          const s1 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
-          if (s1 > st.spent_seq) { st.spent_seq = s1; changed = true; }
-        } else if (n > st.spent_seq) { st.spent_seq = n; changed = true; }
-        p.delete("bucket_reset"); p.delete("spent_seq");
-      } else if (p.has("spent_seq")) {
-        const s2 = Math.max(0, parseInt(p.get("spent_seq"), 10) || 0);
-        if (s2 > st.spent_seq) { st.spent_seq = s2; changed = true; }
-        p.delete("spent_seq");
-      } else {
-        return;
-      }
-      if (changed) save();
-      let qs = "";
-      try { qs = p.toString(); } catch (e) { qs = ""; }
+      const res = core.applyResetParams(location.search);
+      if (!res || !res.handled) return;
+      const qs = res.query == null ? "" : res.query;
       try { history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + (location.hash || "")); } catch (e) { /* */ }
     }
     function ticketInfo(completed) {
+      const st = core.getState();
       const c = Math.max(0, Math.floor(Number(completed) || 0));
       const earned = Math.floor(c / CARDS_PER_TICKET);
       const spent = Math.max(0, st.spent_seq || 0);
       return { completed: c, total: CARDS_TOTAL, earned: earned, spent: spent, balance: Math.max(0, earned - spent) };
     }
     function rewardLinkURL(completed) {
+      const st = core.getState();
       const p = new URLSearchParams();
       p.set("cards", String(Math.max(0, Math.floor(Number(completed) || 0))));
       p.set("study", String(Math.floor(st.total_seconds)));
@@ -857,18 +1047,20 @@
       applyUrlParams();
       const evs = ["pointerdown", "keydown", "touchstart", "wheel", "scroll", "input", "change"];
       for (let i = 0; i < evs.length; i++) {
-        try { document.addEventListener(evs[i], markActive, { passive: true, capture: true }); } catch (e) { document.addEventListener(evs[i], markActive, true); }
+        try { document.addEventListener(evs[i], core.markActive, { passive: true, capture: true }); } catch (e) { document.addEventListener(evs[i], core.markActive, true); }
       }
-      document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") commit(true); else lastTick = Date.now(); });
-      window.addEventListener("pagehide", function () { commit(true); });
-      setInterval(function () { commit(false); }, TICK_MS);
+      document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") core.onHide(); else core.resume(); });
+      window.addEventListener("pagehide", function () { core.onHide(); });
+      setInterval(function () { core.tick(); }, core.TICK_MS);
     }
     init();
     return {
       KEY: TIME_KEY, REWARD_URL: REWARD_URL,
-      getState: function () { return JSON.parse(JSON.stringify(st)); },
+      getState: function () { return core.getState(); },
       ticketInfo: ticketInfo, ticketBalance: function (completed) { return ticketInfo(completed).balance; },
-      rewardLinkURL: rewardLinkURL, applyUrlParams: applyUrlParams, fmtStudy: fmtStudy
+      rewardLinkURL: rewardLinkURL, applyUrlParams: applyUrlParams, fmtStudy: fmtStudy,
+      noteStudyAction: function (kind, meta) { return core.noteStudyAction(kind, meta); },
+      reload: function () { core.reload(); }
     };
   })();
 
@@ -1568,6 +1760,7 @@
     s.record.push({ cardId: card.id, correct: correct });
     gradeCard(card, correct ? 3 : 1);
     noteAnswer(correct);
+    TimeReward.noteStudyAction("vocab", { type: s.mode || "quiz", card: card.id, correct: !!correct });
     saveActiveSessionFromUi(s); /* 채점 결과 화면(정답·오답·보기 순서)까지 그대로 복원할 수 있게 저장 */
     render();
   }
@@ -1601,6 +1794,7 @@
     gradeCard(card, g);
     const correct = g >= 3;
     noteAnswer(correct); /* 🃏 플래시카드도 포카 조각 누적(streak)·stats 반영 — 알음/쉬움(g>=3)만 +1, 모름/어려움은 streak 유지 */
+    TimeReward.noteStudyAction("vocab", { type: "flash", card: card.id, g: g, correct: correct });
     if (correct) s.correctCount++;
     else { s.wrongCount++; if (s.wrongIds.indexOf(card.id) < 0) s.wrongIds.push(card.id); }
     s.record.push({ cardId: card.id, correct: correct, g: g });
@@ -1725,6 +1919,7 @@
       correct = !!opt.correct;
     }
     ex.answers[ex.idx] = { your: your, correct: correct };
+    TimeReward.noteStudyAction("vocab", { type: "exam", card: card.id, correct: correct });
     if (ex.idx + 1 >= ex.questions.length) { finishExam(); return; }
     ex.idx++; ex.picked = null; ex.input = "";
     render();
@@ -3349,6 +3544,7 @@
   }
   window.addEventListener("progresssync:applied", function () {
     App.state = loadState();
+    try { TimeReward.reload(); } catch (e) { /* */ }
     if (App.data) rebuildIndex();
     renderPocaStrip();
     if (isQuizInProgress()) return; /* 풀이 중: 카드 DOM 유지 · 상태·포카 바만 조용히 갱신 */

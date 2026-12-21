@@ -116,7 +116,9 @@
     }
     if (k === K.time) {
       var t = Core.normalizeTime(val);
-      return !t.total_seconds && !t.reset_seq && !t.spent_seq && !t.bucket_seconds;
+      return !t.total_seconds && !t.reset_seq && !t.spent_seq && !t.bucket_seconds &&
+        !(t.proof.sci_actions || t.proof.kor_actions || t.proof.vocab_actions ||
+          t.proof.discarded_seconds || t.proof.discarded_events || t.proof.last_action_at);
     }
     if (k === K.sci) {
       var s = Core.normalizeSci(val);
@@ -435,6 +437,11 @@
   /* ── 공부 시간 틱 vs 중요 변경 구분 ──
      K.time 에서 total_seconds·bucket_seconds·last_active·updated_at 만 다른 경우 = 타이머 틱(조용히 45초 주기).
      reset_seq·spent_seq(시청권 사용·저금통 리셋)나 다른 키 변경 = 중요 변경(즉시 ⏳ 저장 중 + 1.5초 디바운스). */
+  function proofSame(a, b) {
+    if (!a || !b) return false;
+    return a.sci_actions === b.sci_actions && a.kor_actions === b.kor_actions && a.vocab_actions === b.vocab_actions &&
+      a.discarded_seconds === b.discarded_seconds && a.discarded_events === b.discarded_events && a.last_action_at === b.last_action_at;
+  }
   function timeTickOnly(prevRaw, nextRaw) {
     if (prevRaw == null || nextRaw == null) return false;
     var a = null, b = null;
@@ -442,12 +449,14 @@
     try { b = JSON.parse(nextRaw); } catch (e) { return false; }
     if (!Core.isObj(a) || !Core.isObj(b)) return false;
     var A = Core.normalizeTime(a), B = Core.normalizeTime(b);
-    return A.reset_seq === B.reset_seq && A.spent_seq === B.spent_seq;
+    /* 🔒 엄격 검증(2026-12-21): 풀이 액션·방치 차단 카운터(proof)가 바뀐 경우는 중요 변경(즉시 1.5초 디바운스).
+       total_seconds·bucket_seconds만 늘어난 경우(액션 커밋 직후의 연쇄 저장 포함)는 조용한 틱 플러시. */
+    return A.reset_seq === B.reset_seq && A.spent_seq === B.spent_seq && proofSame(A.proof, B.proof);
   }
-  /* pull() 비교용 — K.time 은 reset_seq·spent_seq 만 남기고 타이머 틱은 무시 */
+  /* pull() 비교용 — K.time 은 reset_seq·spent_seq·proof 만 남기고 타이머 틱은 무시 */
   function dataNoTimeTicks(doc) {
     var d = Core.dataOfDoc(doc);
-    d.time = { reset_seq: d.time.reset_seq, spent_seq: d.time.spent_seq };
+    d.time = { reset_seq: d.time.reset_seq, spent_seq: d.time.spent_seq, proof: d.time.proof };
     return d;
   }
   function rawSnapshot() {
@@ -964,9 +973,25 @@
     return out;
   }
 
-  /* ── time (v1) ── */
+  /* ── time (v1 + 🔒 proof v2) ──
+   *  proof = { sci_actions, kor_actions, vocab_actions, discarded_seconds, discarded_events,
+   *            last_action_at, idle_cap_s:90, version:2 }
+   *  기존 legacy 데이터(proof 없음)는 0 기본값으로 호환한다. */
+  function normalizeProof(raw) {
+    var p = { sci_actions: 0, kor_actions: 0, vocab_actions: 0, discarded_seconds: 0, discarded_events: 0, last_action_at: 0, idle_cap_s: 90, version: 2 };
+    if (!isObj(raw)) return p;
+    p.sci_actions = Math.max(0, Math.floor(num(raw.sci_actions)));
+    p.kor_actions = Math.max(0, Math.floor(num(raw.kor_actions)));
+    p.vocab_actions = Math.max(0, Math.floor(num(raw.vocab_actions)));
+    p.discarded_seconds = Math.max(0, Math.floor(num(raw.discarded_seconds)));
+    p.discarded_events = Math.max(0, Math.floor(num(raw.discarded_events)));
+    p.last_action_at = Math.max(0, Math.floor(num(raw.last_action_at)));
+    p.idle_cap_s = 90;
+    p.version = 2;
+    return p;
+  }
   function normalizeTime(raw) {
-    var d = { v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0, last_active: 0, updated_at: 0 };
+    var d = { v: 1, total_seconds: 0, bucket_seconds: 0, reset_seq: 0, spent_seq: 0, last_active: 0, updated_at: 0, proof: normalizeProof(null) };
     if (!isObj(raw)) return d;
     d.total_seconds = Math.max(0, Math.floor(num(raw.total_seconds)));
     d.bucket_seconds = Math.min(d.total_seconds, Math.max(0, Math.floor(num(raw.bucket_seconds))));
@@ -974,6 +999,7 @@
     d.spent_seq = Math.max(0, Math.floor(num(raw.spent_seq)));
     d.last_active = Math.max(0, Math.floor(num(raw.last_active)));
     d.updated_at = Math.max(0, Math.floor(num(raw.updated_at)));
+    d.proof = normalizeProof(raw.proof);
     return d;
   }
   function mergeTime(a, b) {
@@ -986,6 +1012,17 @@
        예전엔 updated_at 이 더 새 쪽 bucket 을 골라, 타이머가 멈춘 기기의 작은 bucket 이
        큰 쪽을 덮어써 공부 시간이 유실됐다 → 같은 reset_seq 면 max 유지 (2026-12-21). */
     else bucket = Math.max(A.bucket_seconds, B.bucket_seconds);
+    var pa = A.proof, pb = B.proof;
+    var proof = {
+      sci_actions: Math.max(pa.sci_actions, pb.sci_actions),
+      kor_actions: Math.max(pa.kor_actions, pb.kor_actions),
+      vocab_actions: Math.max(pa.vocab_actions, pb.vocab_actions),
+      discarded_seconds: Math.max(pa.discarded_seconds, pb.discarded_seconds),
+      discarded_events: Math.max(pa.discarded_events, pb.discarded_events),
+      last_action_at: Math.max(pa.last_action_at, pb.last_action_at),
+      idle_cap_s: 90,
+      version: 2
+    };
     return {
       v: 1,
       total_seconds: total,
@@ -993,7 +1030,8 @@
       reset_seq: Math.max(A.reset_seq, B.reset_seq),
       spent_seq: Math.max(A.spent_seq, B.spent_seq),
       last_active: Math.max(A.last_active, B.last_active),
-      updated_at: Math.max(A.updated_at, B.updated_at)
+      updated_at: Math.max(A.updated_at, B.updated_at),
+      proof: proof
     };
   }
 
@@ -1577,7 +1615,7 @@
     POCA_CARD_IDS: POCA_CARD_IDS,
     isObj: isObj, num: num, str: str, stableStringify: stableStringify,
     normalizePoca: normalizePoca, mergePoca: mergePoca, countCompleted: countCompleted,
-    normalizeTime: normalizeTime, mergeTime: mergeTime,
+    normalizeTime: normalizeTime, normalizeProof: normalizeProof, mergeTime: mergeTime,
     normalizeSci: normalizeSci, normalizeKor: normalizeKor, normalizeAtMap: normalizeAtMap,
     mergeSci: mergeSci, mergeKor: mergeKor, mergeTimedMap: mergeTimedMap, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
     mergeHighlightMaps: mergeHighlightMaps, mergeMemoMaps: mergeMemoMaps,
