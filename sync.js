@@ -942,8 +942,9 @@
     var bucket;
     if (A.reset_seq > B.reset_seq) bucket = A.bucket_seconds;
     else if (B.reset_seq > A.reset_seq) bucket = B.bucket_seconds;
-    else if (A.updated_at > B.updated_at) bucket = A.bucket_seconds;
-    else if (B.updated_at > A.updated_at) bucket = B.bucket_seconds;
+    /* 같은 reset_seq 안에서 저금통(bucket)은 줄지 않는다(리셋 때만 reset_seq 가 오른다).
+       예전엔 updated_at 이 더 새 쪽 bucket 을 골라, 타이머가 멈춘 기기의 작은 bucket 이
+       큰 쪽을 덮어써 공부 시간이 유실됐다 → 같은 reset_seq 면 max 유지 (2026-12-21). */
     else bucket = Math.max(A.bucket_seconds, B.bucket_seconds);
     return {
       v: 1,
