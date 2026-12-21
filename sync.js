@@ -10,7 +10,8 @@
  *                  여분 중복(dup)은 카드별 변경 번호 dupSeq 가 높은 쪽 채택(같으면 최댓값) — 교환·업그레이드 차감(−4)이
  *                  다른 기기의 옛 dup 최댓값으로 부활하던 버그(2026-12-21 '여분 부족' 깜빡임) 방지 · dupSeq 없는 옛 데이터는 0
  *      time      : total_seconds 최댓값 · reset_seq/spent_seq 최댓값 · bucket_seconds 는 reset_seq 높은 쪽 우선
- *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
+ *      study_lab : 문항별 타임스탬프(at) LWW — 답안·힌트·해설·서술형·채점·지문 핵심 표시·메모 각각 값이 없어도(다시 풀기/취소 tombstone)
+ *                  시각이 더 새 쪽이 이긴다 · 타임스탬프 없는 옛 데이터(at=0)끼리는 합집합 · 충돌 시 updatedAt 최신인 쪽 · 힌트/해설은 OR
  *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
  *                  examDate·examTime(시험일·시험 시간 "HH:MM" KST)은 updatedAt 최신 쪽 · 한쪽만 있으면 있는 쪽(빈 값으로 덮어쓰지 않음)
  *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
@@ -119,11 +120,12 @@
     }
     if (k === K.sci) {
       var s = Core.normalizeSci(val);
-      return !hasAnyKeys(s.answers, s.hints, s.explains);
+      return !hasAnyKeys(s.answers, s.hints, s.explains, s.answerAt, s.hintAt, s.explainAt);
     }
     if (k === K.kor) {
       var ko = Core.normalizeKor(val);
-      return !hasAnyKeys(ko.choice, ko.hints, ko.explains, ko.essays, ko.grades, ko.memos, ko.highlights);
+      return !hasAnyKeys(ko.choice, ko.hints, ko.explains, ko.essays, ko.grades, ko.memos, ko.highlights,
+        ko.choiceAt, ko.hintAt, ko.explainAt, ko.essayAt, ko.gradeAt, ko.memoAt, ko.highlightAt);
     }
     if (k === K.vocab) {
       var v = Core.normalizeVocab(val);
@@ -681,13 +683,14 @@
     if (!document.getElementById("psyncStyle")) {
       var st = document.createElement("style");
       st.id = "psyncStyle";
-      /* 동기화 상태 칩 — 오른쪽 아래 모서리 컴팩트 배지(study-lab 커밋 578dd80 과 동일한 10px).
-         함보카 4탭 내비는 상단 세그먼트 바(B+안)로 올라가 하단에 고정 바가 없으므로 일반 브라우저는 bottom 10px.
-         학습지원 앱(UA StudySupport/)은 하단 5탭 바(56dp + 가운데 솟은 해설 원)가 웹뷰 바닥을 덮으므로
-         칩을 82px 위로 올려 5탭 바·해설 원 위에 깔끔히 띄운다(vocab.css --bottom-clear: 108px 와 같은 기준). */
+      /* 동기화 상태 칩 — 화면 오른쪽 아래 모서리, 탭 바 바로 위에 작게 둔다.
+         일반 모바일 브라우저는 10px + safe-area.
+         학습지원 앱(WebView)은 UA 에 StudySupport/ 가 붙고(html.psync-in-app) 하단 5탭 바가 웹뷰 바닥을 덮으므로
+         앱별 --psync-in-app-bottom 만큼 띄운다 — study-lab 기본 36px · english(vocab.css html.in-app) 82px.
+         sync.js 를 study-lab·english 에서 바이트 동일하게 유지하려고 값은 CSS 변수로 둔다(2026-12-21). */
       st.textContent =
         '.psync-chip{position:fixed;right:8px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:46;display:inline-flex;align-items:center;gap:3px;margin:0;padding:3px 8px;border-radius:999px;border:1px solid rgba(120,130,150,.35);background:rgba(255,253,248,.92);color:#3b4252;font:800 10px/1.2 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;box-shadow:0 1px 5px rgba(15,20,30,.16);cursor:pointer;-webkit-tap-highlight-color:transparent;opacity:.86}' +
-        'html.psync-in-app .psync-chip{bottom:calc(82px + env(safe-area-inset-bottom))}' +
+        'html.psync-in-app .psync-chip{bottom:calc(var(--psync-in-app-bottom,36px) + env(safe-area-inset-bottom))}' +
         '.psync-chip.saving{opacity:.7}' +
         '.psync-chip.error{border-color:#d97706;color:#b45309}' +
         '@media (prefers-color-scheme:dark){.psync-chip{background:rgba(27,30,38,.92);color:#e6e9f0;border-color:rgba(150,160,180,.3)}.psync-chip.error{color:#fbbf24}}' +
@@ -1019,21 +1022,42 @@
     return (B.verified_at || 0) > (A.verified_at || 0) ? B : A;
   }
 
-  /* ── study_lab (science · korean) ── */
+  /* ── study_lab (science · korean) ──
+   *  문항별 타임스탬프(at) LWW — 값이 있어도 없어도(다시 풀기 tombstone) 시각이 더 새 쪽이 이긴다.
+   *  · science: answers/answerAt · hints/hintAt · explains/explainAt
+   *  · korean : choice/choiceAt · essays/essayAt · grades/gradeAt · hints/hintAt · explains/explainAt
+   *    (+ 세트 단위 memos·highlights 는 기존 합집합)
+   *  타임스탬프가 없는 옛 데이터(at=0)끼리는 기존 규칙(합집합 · 충돌 시 updatedAt 최신 쪽 · 힌트/해설 OR)을 그대로 쓴다.
+   *  예전에는 삭제가 표현되지 않아 '다시 풀기'로 지운 답안·채점을 원격 옛 값이 합집합으로 되살렸다(2026-12-21). */
+  function normalizeAtMap(raw) {
+    var out = {};
+    if (!isObj(raw)) return out;
+    Object.keys(raw).forEach(function (k) {
+      var t = Math.max(0, Math.floor(num(raw[k])));
+      if (t > 0) out[k] = t;
+    });
+    return out;
+  }
   function normalizeSci(raw) {
-    var d = { answers: {}, hints: {}, explains: {} };
+    var d = { answers: {}, hints: {}, explains: {}, answerAt: {}, hintAt: {}, explainAt: {} };
     if (!isObj(raw)) return d;
     if (isObj(raw.answers)) d.answers = clone(raw.answers);
     if (isObj(raw.hints)) d.hints = clone(raw.hints);
     if (isObj(raw.explains)) d.explains = clone(raw.explains);
+    d.answerAt = normalizeAtMap(raw.answerAt);
+    d.hintAt = normalizeAtMap(raw.hintAt);
+    d.explainAt = normalizeAtMap(raw.explainAt);
     return d;
   }
   var KOR_FIELDS = ["choice", "hints", "explains", "essays", "grades", "memos", "highlights"];
+  var KOR_AT_FIELDS = ["choiceAt", "hintAt", "explainAt", "essayAt", "gradeAt", "memoAt", "highlightAt"];
   function normalizeKor(raw) {
     var d = {};
     KOR_FIELDS.forEach(function (k) { d[k] = {}; });
+    KOR_AT_FIELDS.forEach(function (k) { d[k] = {}; });
     if (!isObj(raw)) return d;
     KOR_FIELDS.forEach(function (k) { if (isObj(raw[k])) d[k] = clone(raw[k]); });
+    KOR_AT_FIELDS.forEach(function (k) { d[k] = normalizeAtMap(raw[k]); });
     return d;
   }
   function hk(m) { return isObj(m) ? m : {}; }
@@ -1065,7 +1089,7 @@
     });
     return out;
   }
-  /* 국어 지문 형광펜: setId 별 인덱스 배열 합집합 */
+  /* 국어 지문 형광펜: setId 별 인덱스 배열 합집합 (타임스탬프 없는 옛 데이터 전용) */
   function mergeArrayMaps(a, b) {
     a = hk(a); b = hk(b);
     var out = {};
@@ -1081,6 +1105,86 @@
     });
     return out;
   }
+  /* 지문 핵심 표시(highlights) — 문단별(setId:para) 타임스탬프 LWW.
+     켜기·끄기 모두 시각이 더 새 쪽이 이기고, 끄기(배열에서 빠짐)도 highlightAt tombstone 으로 남아
+     다른 기기의 옛 ON 이 합집합으로 되살아나지 않는다(2026-12-21 '핵심 표시' 취소 버그).
+     타임스탬프 없는 옛 데이터(at=0)끼리는 기존 합집합. */
+  function mergeHighlightMaps(a, atA, b, atB) {
+    var A = hk(a), B = hk(b), TA = hk(atA), TB = hk(atB);
+    var onA = {}, onB = {}, keys = {};
+    function mark(src, dst) {
+      Object.keys(src).forEach(function (setId) {
+        var arr = Array.isArray(src[setId]) ? src[setId] : [];
+        arr.forEach(function (p) { var k = setId + ":" + Math.floor(num(p)); dst[k] = true; keys[k] = true; });
+      });
+    }
+    mark(A, onA); mark(B, onB);
+    Object.keys(TA).forEach(function (k) { keys[k] = true; });
+    Object.keys(TB).forEach(function (k) { keys[k] = true; });
+    var out = {}, ats = {};
+    Object.keys(keys).forEach(function (k) {
+      var ta = Math.max(0, Math.floor(num(TA[k]))), tb = Math.max(0, Math.floor(num(TB[k])));
+      var aOn = !!onA[k], bOn = !!onB[k];
+      var on;
+      if (ta === 0 && tb === 0) {
+        on = aOn || bOn;
+      } else {
+        var useA = ta >= tb;                 /* 같으면 로컬(A) 우선 — 결정적 */
+        on = useA ? aOn : bOn;
+        ats[k] = useA ? ta : tb;
+      }
+      if (!on) return;                        /* 취소(tombstone) — ats[k] 만 남긴다 */
+      var cut = k.lastIndexOf(":");
+      var setId = k.slice(0, cut), para = Math.floor(Number(k.slice(cut + 1)));
+      if (!setId || !(para >= 0)) return;
+      if (!out[setId]) out[setId] = [];
+      if (out[setId].indexOf(para) < 0) out[setId].push(para);
+    });
+    Object.keys(out).forEach(function (setId) { out[setId].sort(function (x, y) { return num(x) - num(y); }); });
+    return { values: out, at: ats };
+  }
+  /* 지문 메모(memos) — 문단별(setId:para) 타임스탬프 LWW. 메모를 지워 빈 문자열이 된 경우도 memoAt tombstone 이라
+     다른 기기의 옛 메모가 되살아나지 않는다. 타임스탬프 없는 옛 데이터(at=0)끼리는 기존 합집합 · 충돌 시 remoteWins. */
+  function mergeMemoMaps(a, atA, b, atB, remoteWins) {
+    var A = hk(a), B = hk(b), TA = hk(atA), TB = hk(atB);
+    var flatA = {}, flatB = {}, keys = {};
+    function flatten(src, dst) {
+      Object.keys(src).forEach(function (setId) {
+        var m = isObj(src[setId]) ? src[setId] : {};
+        Object.keys(m).forEach(function (p) {
+          var k = setId + ":" + p;
+          dst[k] = hasVal(m[p]) ? str(m[p]) : "";
+          keys[k] = true;
+        });
+      });
+    }
+    flatten(A, flatA); flatten(B, flatB);
+    Object.keys(TA).forEach(function (k) { keys[k] = true; });
+    Object.keys(TB).forEach(function (k) { keys[k] = true; });
+    var out = {}, ats = {};
+    Object.keys(keys).forEach(function (k) {
+      var ta = Math.max(0, Math.floor(num(TA[k]))), tb = Math.max(0, Math.floor(num(TB[k])));
+      var av = flatA[k] !== undefined ? flatA[k] : "", bv = flatB[k] !== undefined ? flatB[k] : "";
+      var val;
+      if (ta === 0 && tb === 0) {
+        if (!av) val = bv;
+        else if (!bv) val = av;
+        else if (av === bv) val = av;
+        else val = remoteWins ? bv : av;
+      } else {
+        var useA = ta >= tb;
+        val = useA ? av : bv;
+        ats[k] = useA ? ta : tb;
+      }
+      if (!val) return;                       /* 지운 메모(tombstone) — ats[k] 만 남긴다 */
+      var cut = k.lastIndexOf(":");
+      var setId = k.slice(0, cut), para = k.slice(cut + 1);
+      if (!setId || para === "") return;
+      if (!out[setId]) out[setId] = {};
+      out[setId][para] = val;
+    });
+    return { values: out, at: ats };
+  }
   function mergeMemos(a, b, remoteWins) {
     a = hk(a); b = hk(b);
     var out = {};
@@ -1092,26 +1196,66 @@
     });
     return out;
   }
+  /* 문항별 타임스탬프 병합 — 시각이 더 새 쪽의 값(또는 값 없음 = 다시 풀기 tombstone)이 이긴다.
+     양쪽 다 타임스탬프가 없으면(옛 데이터) 기존 규칙: 값 합집합 · 둘 다 있으면 remoteWins 쪽 · 플래그(힌트/해설)는 OR.
+     ats[k] 는 값이 없어도(tombstone) 남겨, 다른 기기의 옛 값이 합집합으로 되살아나지 않게 한다. */
+  function mergeTimedMap(av, atA, bv, atB, remoteWins, isFlag) {
+    var A = hk(av), B = hk(bv);
+    var TA = hk(atA), TB = hk(atB);
+    var keys = {};
+    Object.keys(A).concat(Object.keys(B)).concat(Object.keys(TA)).concat(Object.keys(TB)).forEach(function (k) { keys[k] = true; });
+    var vals = {}, ats = {};
+    Object.keys(keys).forEach(function (k) {
+      var ta = Math.max(0, Math.floor(num(TA[k]))), tb = Math.max(0, Math.floor(num(TB[k])));
+      var aHas = isFlag ? !!A[k] : hasVal(A[k]);
+      var bHas = isFlag ? !!B[k] : hasVal(B[k]);
+      if (ta === 0 && tb === 0) {
+        if (aHas && bHas) {
+          if (isFlag) vals[k] = true;
+          else if (stableStringify(A[k]) === stableStringify(B[k])) vals[k] = clone(A[k]);
+          else vals[k] = clone(remoteWins ? B[k] : A[k]);
+        } else if (aHas) vals[k] = isFlag ? true : clone(A[k]);
+        else if (bHas) vals[k] = isFlag ? true : clone(B[k]);
+        else if (A[k] !== undefined) vals[k] = clone(A[k]);
+        else if (B[k] !== undefined) vals[k] = clone(B[k]);
+        return;
+      }
+      var useA = ta >= tb;                 /* 같으면 로컬(A) 우선 — 결정적 */
+      var winHas = useA ? aHas : bHas;
+      ats[k] = useA ? ta : tb;
+      if (winHas) vals[k] = isFlag ? true : clone(useA ? A[k] : B[k]);
+      /* winHas=false → 값 없음(tombstone): ats[k] 만 남아 옛 값을 되살리지 않는다 */
+    });
+    return { values: vals, at: ats };
+  }
   function mergeSci(a, b, localTs, remoteTs) {
     var A = normalizeSci(a), B = normalizeSci(b);
     var remoteWins = num(remoteTs) > num(localTs);
+    var answers = mergeTimedMap(A.answers, A.answerAt, B.answers, B.answerAt, remoteWins, false);
+    var hints = mergeTimedMap(A.hints, A.hintAt, B.hints, B.hintAt, remoteWins, true);
+    var explains = mergeTimedMap(A.explains, A.explainAt, B.explains, B.explainAt, remoteWins, true);
     return {
-      answers: mergeValueMaps(A.answers, B.answers, remoteWins),
-      hints: mergeFlagMaps(A.hints, B.hints),
-      explains: mergeFlagMaps(A.explains, B.explains)
+      answers: answers.values, hints: hints.values, explains: explains.values,
+      answerAt: answers.at, hintAt: hints.at, explainAt: explains.at
     };
   }
   function mergeKor(a, b, localTs, remoteTs) {
     var A = normalizeKor(a), B = normalizeKor(b);
     var remoteWins = num(remoteTs) > num(localTs);
+    var choice = mergeTimedMap(A.choice, A.choiceAt, B.choice, B.choiceAt, remoteWins, false);
+    var hints = mergeTimedMap(A.hints, A.hintAt, B.hints, B.hintAt, remoteWins, true);
+    var explains = mergeTimedMap(A.explains, A.explainAt, B.explains, B.explainAt, remoteWins, true);
+    var essays = mergeTimedMap(A.essays, A.essayAt, B.essays, B.essayAt, remoteWins, false);
+    var grades = mergeTimedMap(A.grades, A.gradeAt, B.grades, B.gradeAt, remoteWins, false);
+    var memos = mergeMemoMaps(A.memos, A.memoAt, B.memos, B.memoAt, remoteWins);
+    var highlights = mergeHighlightMaps(A.highlights, A.highlightAt, B.highlights, B.highlightAt);
     return {
-      choice: mergeValueMaps(A.choice, B.choice, remoteWins),
-      hints: mergeFlagMaps(A.hints, B.hints),
-      explains: mergeFlagMaps(A.explains, B.explains),
-      essays: mergeValueMaps(A.essays, B.essays, remoteWins),
-      grades: mergeValueMaps(A.grades, B.grades, remoteWins),
-      memos: mergeMemos(A.memos, B.memos, remoteWins),
-      highlights: mergeArrayMaps(A.highlights, B.highlights)
+      choice: choice.values, hints: hints.values, explains: explains.values,
+      essays: essays.values, grades: grades.values,
+      memos: memos.values,
+      highlights: highlights.values,
+      choiceAt: choice.at, hintAt: hints.at, explainAt: explains.at, essayAt: essays.at, gradeAt: grades.at,
+      memoAt: memos.at, highlightAt: highlights.at
     };
   }
 
@@ -1434,8 +1578,9 @@
     isObj: isObj, num: num, str: str, stableStringify: stableStringify,
     normalizePoca: normalizePoca, mergePoca: mergePoca, countCompleted: countCompleted,
     normalizeTime: normalizeTime, mergeTime: mergeTime,
-    normalizeSci: normalizeSci, normalizeKor: normalizeKor,
-    mergeSci: mergeSci, mergeKor: mergeKor, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
+    normalizeSci: normalizeSci, normalizeKor: normalizeKor, normalizeAtMap: normalizeAtMap,
+    mergeSci: mergeSci, mergeKor: mergeKor, mergeTimedMap: mergeTimedMap, mergeValueMaps: mergeValueMaps, mergeFlagMaps: mergeFlagMaps, mergeArrayMaps: mergeArrayMaps,
+    mergeHighlightMaps: mergeHighlightMaps, mergeMemoMaps: mergeMemoMaps,
     defaultVocab: defaultVocab, normalizeVocab: normalizeVocab, vocabForStorage: vocabForStorage,
     normalizeActiveSession: normalizeActiveSession, mergeActiveSession: mergeActiveSession,
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,

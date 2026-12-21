@@ -29,7 +29,8 @@
   /* 상단 세그먼트 내비(.nav)가 붙는 높이 — measureTopbar() 가 .topbar 높이로 채운다 */
   --topbar-in-h: 50px;
 }
-html.in-app { --bottom-clear: 108px; }
+/* 학습지원 앱에서 sync.js 동기화 칩을 5탭 바(56dp + 중앙 해설 원) 위로 띄우는 거리 — sync.js 는 study-lab·english 바이트 동일본이고 기본값 36px */
+html.in-app { --bottom-clear: 108px; --psync-in-app-bottom: 82px; }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #13151a;
