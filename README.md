@@ -133,3 +133,10 @@ python3 qa/qa_stars_sync.py   # (study-lab 저장소) 두 기기 별표 동기�
 - `sync.js` `mergePoca`: `dup`는 `dupSeq` 높은 쪽 채택(같으면 최댓값), `rev`가 다르면 높은 쪽 pieces·dup·dupSeq·special·history 가 정본(`awardedQuestions`만 합집합). study-lab Core와 바이트 동일.
 - 캐시 버스터 `vocab.js?v=20261221-rollbackrev` · `sync.js?v=20261221-rollbackrev` · `hyp-roulette.js?v=20261221-rollbackrev` (`vocab.css=20261220-swipefix` · `hyp-roulette.css=20261221-smooth` 유지).
 - 검증: `study-lab/qa/sync.test.js` 39/39(Core 동일성 포함) · `study-lab/qa/test_poca_v2_logic.py` 126/126(study-lab↔함보카 교차 호환, dupSeq 번호 일치) · 로컬 360×800 HYP `applyCardToPoca` 완성 카드 중복 → `dupSeq 3→4` 확인.
+
+### 🩹 sync.js 다시 풀기·핵심 표시 취소 tombstone 동기화 — study-lab 바이트 동일본 (2026-12-21)
+
+- study-lab `sync.js` 와 **바이트 동일**(`dcb1b46`). 바뀐 내용: `study_lab` 문항별 타임스탬프 LWW(`answerAt`/`hintAt`/`explainAt`/`choiceAt`/`essayAt`/`gradeAt`) + 지문 문단별 `highlightAt`·`memoAt` — 다시 풀기/취소 tombstone 이 옛 서버 값을 되살리지 않는다. 칩 위치는 CSS 변수 `--psync-in-app-bottom`(study-lab 기본 36px · english `vocab.css` `html.in-app` **82px** 유지).
+- `listStars`(별표)는 기존 단어별 `{v,t}` tombstone LWW 유지, `activeSession` tombstone 유지.
+- 캐시 버스터: `vocab.html` `sync.js?v=20261221-resetsync` · `vocab.css?v=20261221-resetsync` (그 외 기존 버스터 유지). `sync-data`/`data/progress.json` 무수정.
+- 검증: 라이브 `https://junhojay0102.github.io/english/` Pages `built dcb1b46` — `vocab.html` 새 버스터 · `sync.js` 바이트 동일 · StudySupport UA 에서 칩 `bottom 82px` · 로드 오류 0. `study-lab/qa/sync.test.js` 47/47(바이트 동일·영어 vocab.css 82px 확인 포함).
