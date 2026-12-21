@@ -1,0 +1,452 @@
+/*! HYP ENGLISH 100점 확인하기 → 룰렛 STOP 뽑기 (함보카 · study-lab 공용)
+ *  - 클래스 접두사 .hyp-* 로만 스코프 (기존 vocab.css / style.css 와 충돌 없음)
+ *  - 의존: 없음 (폰트·이미지 CDN 없이 CSS 그라데이션으로 그림)
+ */
+.hyp-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 2px;
+}
+.hyp-check-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 46px;
+  padding: 10px 18px 10px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #6d4be0 0%, #c74fd8 55%, #ff7a9c 100%);
+  color: #fff;
+  font: inherit;
+  font-weight: 800;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(109, 75, 224, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+.hyp-check-btn:hover { filter: brightness(1.05); box-shadow: 0 8px 20px rgba(109, 75, 224, 0.35); }
+.hyp-check-btn:active { transform: translateY(1px) scale(0.985); }
+.hyp-check-btn:focus-visible { outline: 3px solid #2b1d63; outline-offset: 2px; }
+.hyp-check-btn[disabled] { opacity: 0.65; cursor: progress; }
+.hyp-check-btn.has-pending { animation: hyp-glow 2.2s ease-in-out infinite; }
+.hyp-check-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #ffe25a;
+  color: #5a3700;
+  font-size: 12px;
+  font-weight: 900;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.55);
+}
+.hyp-check-badge[hidden] { display: none; }
+.hyp-check-note {
+  flex: 1 1 160px;
+  min-height: 1.2em;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #7a6a55;
+}
+.hyp-check-note.ok { color: #1f7a4d; font-weight: 700; }
+.hyp-check-note.err { color: #b23a48; font-weight: 700; }
+
+/* ── 공통 오버레이 ── */
+.hyp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(16px, env(safe-area-inset-top)) 14px max(18px, env(safe-area-inset-bottom));
+  background: radial-gradient(120% 90% at 50% 0%, rgba(66, 38, 118, 0.86), rgba(15, 12, 26, 0.92));
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  overflow-y: auto;
+  color: #2a2140;
+  animation: hyp-fade 0.22s ease both;
+  font-family: "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, -apple-system, sans-serif;
+}
+.hyp-overlay * { box-sizing: border-box; }
+.hyp-confetti-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+.hyp-panel {
+  position: relative;
+  z-index: 2;
+  width: min(100%, 400px);
+  border-radius: 28px;
+  padding: 26px 20px 20px;
+  background:
+    radial-gradient(120% 70% at 50% -10%, #fff6d9 0%, rgba(255, 246, 217, 0) 58%),
+    linear-gradient(180deg, #ffffff 0%, #fffaf2 100%);
+  box-shadow: 0 24px 60px rgba(10, 8, 24, 0.45), inset 0 1px 0 #fff;
+  text-align: center;
+  animation: hyp-pop 0.32s cubic-bezier(0.2, 1.25, 0.35, 1) both;
+}
+.hyp-x {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(60, 44, 104, 0.08);
+  color: #4a3a72;
+  font-size: 18px;
+  font-weight: 800;
+  cursor: pointer;
+  z-index: 4;
+}
+.hyp-x:hover { background: rgba(60, 44, 104, 0.16); }
+.hyp-x:disabled { opacity: 0.4; cursor: default; }
+
+/* ── 축하 모달 ── */
+.hyp-kicker {
+  display: inline-block;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffe7a6, #ffc9dc);
+  color: #6a2c6e;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.02em;
+}
+.hyp-title-100 {
+  margin: 12px 0 2px;
+  font-size: clamp(30px, 9vw, 40px);
+  line-height: 1.08;
+  font-weight: 900;
+  letter-spacing: -0.03em;
+  background: linear-gradient(120deg, #6d4be0 0%, #c24bd6 45%, #ff5f8f 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 3px 0 rgba(255, 255, 255, 0.8));
+}
+.hyp-congrats {
+  font-size: 17px;
+  font-weight: 800;
+  color: #4a2d7a;
+  margin: 0 0 14px;
+}
+.hyp-exam {
+  margin: 0 auto 14px;
+  padding: 14px 14px 12px;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #f6f1ff 0%, #fff 100%);
+  border: 1.5px solid #e4d8ff;
+  text-align: left;
+}
+.hyp-exam-cat {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: #6d4be0;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  margin-right: 6px;
+  vertical-align: 2px;
+}
+.hyp-exam-pass {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+  font-size: 11px;
+  font-weight: 800;
+  vertical-align: 2px;
+}
+.hyp-exam-title {
+  margin-top: 8px;
+  font-size: 18px;
+  line-height: 1.32;
+  font-weight: 900;
+  color: #251a45;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.hyp-exam-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 13px;
+  color: #665a80;
+}
+.hyp-exam-score {
+  font-size: 26px;
+  font-weight: 900;
+  color: #c24bd6;
+  letter-spacing: -0.02em;
+}
+.hyp-reward-line {
+  margin: 0 0 16px;
+  font-size: 14px;
+  font-weight: 800;
+  color: #4a2d7a;
+}
+.hyp-reward-line b { color: #e0457b; }
+
+/* ── 공통 버튼 ── */
+.hyp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 52px;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 16px;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, filter 0.12s ease, box-shadow 0.12s ease;
+}
+.hyp-btn:active { transform: translateY(1px) scale(0.99); }
+.hyp-btn:focus-visible { outline: 3px solid #2b1d63; outline-offset: 2px; }
+.hyp-btn:disabled { opacity: 0.55; cursor: default; }
+.hyp-btn.primary {
+  color: #fff;
+  background: linear-gradient(135deg, #ff6a8e 0%, #d24bd0 50%, #6d4be0 100%);
+  box-shadow: 0 10px 22px rgba(194, 75, 214, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.hyp-btn.primary:hover { filter: brightness(1.05); }
+.hyp-btn.ghost {
+  margin-top: 8px;
+  min-height: 44px;
+  font-size: 14px;
+  color: #5a4788;
+  background: rgba(109, 75, 224, 0.08);
+}
+.hyp-btn.stop {
+  max-width: 190px;
+  margin: 0 auto;
+  min-height: 60px;
+  font-size: 21px;
+  border-radius: 999px;
+  color: #fff;
+  background: linear-gradient(135deg, #ff4769 0%, #e0308b 55%, #b02bc4 100%);
+  box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35);
+  animation: hyp-pulse 1.15s ease-in-out infinite;
+}
+.hyp-btn.stop:disabled { animation: none; }
+
+/* ── 룰렛 화면 ── */
+.hyp-roulette-head {
+  font-size: 15px;
+  font-weight: 800;
+  color: #4a2d7a;
+  margin: 0 26px 2px;
+  word-break: keep-all;
+}
+.hyp-roulette-sub {
+  font-size: 12px;
+  color: #7a6a95;
+  margin: 0 0 10px;
+}
+.hyp-wheel-stage {
+  position: relative;
+  width: min(78vw, 312px);
+  aspect-ratio: 1 / 1;
+  margin: 2px auto 12px;
+  filter: drop-shadow(0 16px 22px rgba(69, 34, 130, 0.25));
+}
+.hyp-wheel-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: 50%;
+}
+.hyp-pointer {
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  width: 0;
+  height: 0;
+  margin-left: -13px;
+  border-left: 13px solid transparent;
+  border-right: 13px solid transparent;
+  border-top: 26px solid #ffd24a;
+  filter: drop-shadow(0 3px 2px rgba(40, 20, 80, 0.45));
+  z-index: 3;
+  transform-origin: 50% 0;
+}
+.hyp-pointer.tick { animation: hyp-tick 0.28s ease; }
+.hyp-wheel-hub {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 54px;
+  height: 54px;
+  margin: -27px 0 0 -27px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #fff 0%, #ffe9a9 45%, #ffc94a 100%);
+  border: 3px solid #fff;
+  box-shadow: 0 4px 10px rgba(40, 20, 80, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  z-index: 3;
+  pointer-events: none;
+}
+.hyp-roulette-hint {
+  min-height: 1.3em;
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #6b5a8a;
+}
+.hyp-roulette-hint.err { color: #c0392b; }
+
+/* ── 결과 화면 ── */
+.hyp-result-kicker {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #efe7ff;
+  color: #5a32b8;
+  font-size: 12px;
+  font-weight: 900;
+}
+.hyp-result-card {
+  margin: 14px auto 12px;
+  padding: 18px 14px 16px;
+  border-radius: 22px;
+  color: #fff;
+  background: linear-gradient(150deg, var(--c1, #7fb6ff) 0%, var(--c2, #3f7be0) 100%);
+  box-shadow: 0 12px 26px rgba(40, 20, 90, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  position: relative;
+  overflow: hidden;
+}
+.hyp-result-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(90% 60% at 85% 0%, rgba(255, 255, 255, 0.38) 0%, rgba(255, 255, 255, 0) 60%);
+  pointer-events: none;
+}
+.hyp-result-card.complete { box-shadow: 0 0 0 3px #ffe25a, 0 14px 30px rgba(255, 196, 0, 0.4); }
+.hyp-result-season {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.24);
+  font-size: 11.5px;
+  font-weight: 800;
+  margin-bottom: 8px;
+}
+.hyp-result-name {
+  font-size: 30px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-shadow: 0 2px 0 rgba(0, 0, 0, 0.12);
+}
+.hyp-result-grade {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.22);
+  font-size: 12px;
+  font-weight: 900;
+  vertical-align: 5px;
+}
+.hyp-result-prog {
+  margin-top: 10px;
+  font-size: 15px;
+  font-weight: 800;
+}
+.hyp-dots { display: flex; justify-content: center; gap: 7px; margin-top: 10px; }
+.hyp-dots i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.32);
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.55);
+}
+.hyp-dots i.on { background: #fff; box-shadow: 0 0 8px rgba(255, 255, 255, 0.9); }
+.hyp-result-badge {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #ffe25a;
+  color: #5a3700;
+  font-size: 12px;
+  font-weight: 900;
+}
+.hyp-receipt {
+  margin: 10px 0 14px;
+  font-size: 11.5px;
+  color: #746793;
+  line-height: 1.45;
+  word-break: break-all;
+}
+.hyp-audit {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f3fbf5;
+  border: 1px solid #bfe8cc;
+  color: #1f6a44;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  word-break: keep-all;
+}
+
+/* ── 애니메이션 ── */
+@keyframes hyp-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes hyp-pop {
+  0% { opacity: 0; transform: translateY(14px) scale(0.94); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes hyp-glow {
+  0%, 100% { box-shadow: 0 6px 16px rgba(109, 75, 224, 0.28), 0 0 0 0 rgba(255, 210, 74, 0.55); }
+  50% { box-shadow: 0 8px 20px rgba(194, 75, 214, 0.42), 0 0 0 7px rgba(255, 210, 74, 0); }
+}
+@keyframes hyp-pulse {
+  0%, 100% { box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 0 0 0 rgba(255, 210, 74, 0.55); }
+  50% { box-shadow: 0 10px 24px rgba(224, 48, 139, 0.42), inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 0 0 10px rgba(255, 210, 74, 0); }
+}
+@keyframes hyp-tick {
+  0% { transform: rotate(0deg); }
+  40% { transform: rotate(14deg); }
+  100% { transform: rotate(0deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hyp-check-btn.has-pending, .hyp-btn.stop { animation: none; }
+  .hyp-panel { animation: none; }
+  .hyp-overlay { animation: none; }
+}
