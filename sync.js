@@ -860,7 +860,8 @@
     return n;
   }
   function normalizePoca(raw) {
-    var st = { v: 2, pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    var st = { v: 2, rev: 0, pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    st.rev = Math.max(0, Math.floor(num(raw && raw.rev)));   /* 롤백 세대 — 높은 쪽이 정본(mergePoca) */
     var ids = {};
     POCA_CARD_IDS.forEach(function (id) { ids[id] = true; });
     var sp = isObj(raw && raw.pieces) ? raw.pieces : {};
@@ -899,6 +900,29 @@
   function mergePoca(a, b) {
     var A = normalizePoca(a), B = normalizePoca(b);
     var out = normalizePoca(null);
+    out.rev = Math.max(A.rev, B.rev);
+    /* rev(롤백 세대)가 다르면 높은 쪽이 정본 — 무자격 교환으로 부푼 옛 기기 조각·dup·history 가
+       정리된 데이터를 다시 부풀리지 못한다(2026-12-21 복구). awardedQuestions 만 합집합(재지급 방지). */
+    if (A.rev !== B.rev) {
+      var W = A.rev > B.rev ? A : B;
+      Object.keys(W.pieces).forEach(function (id) {
+        out.pieces[id] = W.pieces[id] || 0;
+        out.dup[id] = W.dup[id] || 0;
+        out.dupSeq[id] = W.dupSeq[id] || 0;
+      });
+      Object.keys(W.special).forEach(function (k) { if (out.pieces[k] >= PER_CARD) out.special[k] = true; });
+      var qkeysR = {};
+      Object.keys(A.awardedQuestions).concat(Object.keys(B.awardedQuestions)).forEach(function (k) { qkeysR[k] = true; });
+      Object.keys(qkeysR).forEach(function (k) {
+        var aa = A.awardedQuestions[k], bb = B.awardedQuestions[k];
+        if (!aa) out.awardedQuestions[k] = clone(bb);
+        else if (!bb) out.awardedQuestions[k] = clone(aa);
+        else out.awardedQuestions[k] = clone(num(bb.at) > num(aa.at) ? bb : aa);
+      });
+      out.history = W.history.map(function (h) { return clone(h); }).slice(0, HISTORY_MAX);
+      out.completedCount = countCompleted(out);
+      return out;
+    }
     var ids = {};
     Object.keys(A.pieces).concat(Object.keys(B.pieces)).forEach(function (id) { ids[id] = true; });
     Object.keys(ids).forEach(function (id) {

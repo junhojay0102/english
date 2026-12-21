@@ -106,7 +106,8 @@
 
   /* ────────────────────────────────────────────── 포카 저장소 (poca.js v2 와 동일 스키마) ── */
   function normalizePoca(raw) {
-    var st = { v: 2, pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    var st = { v: 2, rev: num(raw && raw.rev, 0), pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    st.rev = Math.max(0, Math.floor(st.rev));
     if (!raw || typeof raw !== "object") {
       CARDS.forEach(function (c) { st.pieces[c.id] = 0; st.dup[c.id] = 0; st.dupSeq[c.id] = 0; });
       return st;
