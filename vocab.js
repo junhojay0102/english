@@ -515,9 +515,15 @@
       return x;
     }
     function emptyState() {
-      const pieces = {}, dup = {};
-      CARDS.forEach(function (c) { pieces[c.id] = 0; dup[c.id] = 0; });
-      return { v: SCHEMA_VERSION, pieces: pieces, dup: dup, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+      const pieces = {}, dup = {}, dupSeq = {};
+      CARDS.forEach(function (c) { pieces[c.id] = 0; dup[c.id] = 0; dupSeq[c.id] = 0; });
+      return { v: SCHEMA_VERSION, pieces: pieces, dup: dup, dupSeq: dupSeq, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    }
+    /* dup 변경 번호(카드별) — 여분 중복은 적립(+1)·교환/업그레이드 차감(−4) 어느 쪽이든 번호를 올린다.
+       sync.js mergePoca 가 번호 높은 쪽 dup 을 채택해 차감 부활(2026-12-21 '여분 부족' 깜빡임)을 막는다. */
+    function bumpDupSeq(st, cardId) {
+      if (!st.dupSeq || typeof st.dupSeq !== "object") st.dupSeq = {};
+      st.dupSeq[cardId] = Math.max(0, Math.floor(Number(st.dupSeq[cardId]) || 0)) + 1;
     }
     function pieceCount(st, card) {
       if (!card) return 0;
@@ -539,6 +545,7 @@
       if (!raw || typeof raw !== "object") return st;
       const srcPieces = (raw.pieces && typeof raw.pieces === "object") ? raw.pieces : {};
       const srcDup = (raw.dup && typeof raw.dup === "object") ? raw.dup : {};
+      const srcSeq = (raw.dupSeq && typeof raw.dupSeq === "object") ? raw.dupSeq : {};
       CARDS.forEach(function (c) {
         let n = Math.max(0, Math.floor(Number(srcPieces[c.id]) || 0));
         let d = Math.max(0, Math.floor(Number(srcDup[c.id]) || 0));
@@ -546,6 +553,7 @@
         if (n > PER_CARD) { d += n - PER_CARD; n = PER_CARD; }
         st.pieces[c.id] = n;
         st.dup[c.id] = d;
+        st.dupSeq[c.id] = Math.max(0, Math.floor(Number(srcSeq[c.id]) || 0));
       });
       if (Array.isArray(raw.special)) {
         raw.special.forEach(function (k) { const c = cardById(k); if (c && isComplete(st, c)) st.special[c.id] = true; });
@@ -619,6 +627,7 @@
       let completed = false, duplicate = false;
       if (wasDone) {
         st.dup[card.id] = dupCountOf(st, card) + 1;
+        bumpDupSeq(st, card.id);
         duplicate = true;
       } else {
         st.pieces[card.id] = before + 1;
@@ -668,6 +677,7 @@
       const d = dupCountOf(st, card);
       if (d < DUP_UPGRADE_COST) return { ok: false, reason: "not_enough_dup", need: DUP_UPGRADE_COST - d, dup: d };
       st.dup[card.id] = d - DUP_UPGRADE_COST;
+      bumpDupSeq(st, card.id);
       st.special[card.id] = true;
       st.history.unshift({ type: "special", code: "스페셜", member: card.member, card: card.id, season: card.season, grade: card.grade, special: true, dup: st.dup[card.id], at: (typeof o.now === "number" ? o.now : Date.now()) });
       if (st.history.length > HISTORY_MAX) st.history.length = HISTORY_MAX;
@@ -692,6 +702,7 @@
         if (d <= 0) continue;
         const take = Math.min(d, need);
         st.dup[c.id] = d - take;
+        bumpDupSeq(st, c.id);
         need -= take;
         deducted.push({ card: c.id, n: take });
       }
@@ -701,10 +712,11 @@
         completed = st.pieces[target.id] >= PER_CARD;
       } else {
         st.dup[target.id] = dupCountOf(st, target) + 1;
+        bumpDupSeq(st, target.id);
         duplicate = true;
       }
       const now = (typeof o.now === "number" && isFinite(o.now)) ? o.now : Date.now();
-      st.history.unshift({ type: "exchange", code: "교환", member: target.member, card: target.id, season: target.season, grade: target.grade, total: pieceCount(st, target), progress: pieceCount(st, target), completed: completed, duplicate: duplicate, dup: dupCountOf(st, target), at: now });
+      st.history.unshift({ type: "exchange", code: "교환", member: target.member, card: target.id, season: target.season, grade: target.grade, total: pieceCount(st, target), progress: pieceCount(st, target), completed: completed, duplicate: duplicate, dup: dupCountOf(st, target), deducted: deducted, at: now });
       if (st.history.length > HISTORY_MAX) st.history.length = HISTORY_MAX;
       st.completedCount = totalCompleted(st);
       save(st);
@@ -728,7 +740,8 @@
       normalize: normalize, load: load, save: save, drawMember: drawMember, seasonBias: seasonBias, pickSeason: pickSeason,
       awardPiece: awardPiece, recordCorrect: recordCorrect, upgradeSpecial: upgradeSpecial, exchangeDup: exchangeDup,
       canExchange: canExchange, isSpecialCard: isSpecialCard, summary: summary, engAwardedCount: engAwardedCount,
-      emptyState: emptyState, totalPieces: totalPieces, totalCompleted: totalCompleted, totalSpecial: totalSpecial, totalDup: totalDup
+      emptyState: emptyState, totalPieces: totalPieces, totalCompleted: totalCompleted, totalSpecial: totalSpecial, totalDup: totalDup,
+      bumpDupSeq: bumpDupSeq
     };
   })();
 

@@ -6,7 +6,9 @@
  *  - 인증 쓰기: GitHub Contents API PUT /repos/junhojay0102/study-lab/contents/data/progress.json (branch: sync-data)
  *      토큰은 localStorage 'omr.v1.pat' (OMR 체크판과 같은 키 — 같은 오리진에서 한 번만 넣으면 세 앱 공통)
  *  - 병합 규칙(진행도 유실 없음):
- *      poca      : 카드 조각/여분 중복 최댓값 · special OR · awardedQuestions·history 합집합
+ *      poca      : 카드 조각 최댓값 · special OR · awardedQuestions·history 합집합
+ *                  여분 중복(dup)은 카드별 변경 번호 dupSeq 가 높은 쪽 채택(같으면 최댓값) — 교환·업그레이드 차감(−4)이
+ *                  다른 기기의 옛 dup 최댓값으로 부활하던 버그(2026-12-21 '여분 부족' 깜빡임) 방지 · dupSeq 없는 옛 데이터는 0
  *      time      : total_seconds 최댓값 · reset_seq/spent_seq 최댓값 · bucket_seconds 는 reset_seq 높은 쪽 우선
  *      study_lab : 문항별 합집합 · 충돌 시 updatedAt 이 최신인 쪽(같으면 로컬) · 힌트/해설은 OR
  *      vocab     : FSRS 카드는 last(최근 복습)가 최신인 쪽 · 나머지는 updatedAt 최신 쪽 + 합집합
@@ -858,19 +860,22 @@
     return n;
   }
   function normalizePoca(raw) {
-    var st = { v: 2, pieces: {}, dup: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    var st = { v: 2, pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
     var ids = {};
     POCA_CARD_IDS.forEach(function (id) { ids[id] = true; });
     var sp = isObj(raw && raw.pieces) ? raw.pieces : {};
     var sd = isObj(raw && raw.dup) ? raw.dup : {};
+    var sq = isObj(raw && raw.dupSeq) ? raw.dupSeq : {};
     Object.keys(sp).forEach(function (k) { ids[k] = true; });
     Object.keys(sd).forEach(function (k) { ids[k] = true; });
+    Object.keys(sq).forEach(function (k) { ids[k] = true; });
     Object.keys(ids).forEach(function (id) {
       var n = Math.max(0, Math.floor(num(sp[id])));
       var d = Math.max(0, Math.floor(num(sd[id])));
       if (n > PER_CARD) { d += n - PER_CARD; n = PER_CARD; }
       st.pieces[id] = n;
       st.dup[id] = d;
+      st.dupSeq[id] = Math.max(0, Math.floor(num(sq[id])));
     });
     if (isObj(raw)) {
       if (Array.isArray(raw.special)) {
@@ -898,7 +903,15 @@
     Object.keys(A.pieces).concat(Object.keys(B.pieces)).forEach(function (id) { ids[id] = true; });
     Object.keys(ids).forEach(function (id) {
       out.pieces[id] = Math.max(A.pieces[id] || 0, B.pieces[id] || 0);
-      out.dup[id] = Math.max(A.dup[id] || 0, B.dup[id] || 0);
+      /* 여분 중복: 카드별 변경 번호(dupSeq)가 높은 쪽이 최신이다(적립 +1 · 교환/업그레이드 −4 모두 번호를 올린다).
+         번호가 같으면(옛 데이터 둘 다 0 · 또는 같은 시점에 양쪽이 따로 적립) 최댓값 — 적립 조각은 잃지 않는다.
+         예전엔 무조건 최댓값이라, 교환으로 4개 차감된 로컬 값이 동기화 때 옛 큰 값으로 되살아나
+         교환 창이 '여분 부족'→'다시 교환 가능'으로 깜빡였고, 교환 차감이 서버에 영영 반영되지 않았다. */
+      var sa = A.dupSeq[id] || 0, sb = B.dupSeq[id] || 0;
+      if (sa > sb) out.dup[id] = A.dup[id] || 0;
+      else if (sb > sa) out.dup[id] = B.dup[id] || 0;
+      else out.dup[id] = Math.max(A.dup[id] || 0, B.dup[id] || 0);
+      out.dupSeq[id] = Math.max(sa, sb);
     });
     Object.keys(A.special).forEach(function (k) { if (out.pieces[k] >= PER_CARD) out.special[k] = true; });
     Object.keys(B.special).forEach(function (k) { if (out.pieces[k] >= PER_CARD) out.special[k] = true; });

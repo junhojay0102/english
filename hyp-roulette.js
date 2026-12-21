@@ -106,18 +106,20 @@
 
   /* ────────────────────────────────────────────── 포카 저장소 (poca.js v2 와 동일 스키마) ── */
   function normalizePoca(raw) {
-    var st = { v: 2, pieces: {}, dup: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
+    var st = { v: 2, pieces: {}, dup: {}, dupSeq: {}, special: {}, awardedQuestions: {}, completedCount: 0, history: [] };
     if (!raw || typeof raw !== "object") {
-      CARDS.forEach(function (c) { st.pieces[c.id] = 0; st.dup[c.id] = 0; });
+      CARDS.forEach(function (c) { st.pieces[c.id] = 0; st.dup[c.id] = 0; st.dupSeq[c.id] = 0; });
       return st;
     }
     var sp = (raw.pieces && typeof raw.pieces === "object") ? raw.pieces : {};
     var sd = (raw.dup && typeof raw.dup === "object") ? raw.dup : {};
+    var sq = (raw.dupSeq && typeof raw.dupSeq === "object") ? raw.dupSeq : {};
     CARDS.forEach(function (c) {
       var n = Math.max(0, Math.floor(num(sp[c.id], 0)));
       var d = Math.max(0, Math.floor(num(sd[c.id], 0)));
       if (n > PER_CARD) { d += n - PER_CARD; n = PER_CARD; }
       st.pieces[c.id] = n; st.dup[c.id] = d;
+      st.dupSeq[c.id] = Math.max(0, Math.floor(num(sq[c.id], 0)));
     });
     if (Array.isArray(raw.special)) {
       raw.special.forEach(function (k) { if (CARD_BY_ID[k] && st.pieces[k] >= PER_CARD) st.special[k] = true; });
@@ -183,6 +185,8 @@
     var completed = false, duplicate = false;
     if (before >= PER_CARD) {
       st.dup[card.id] = num(st.dup[card.id], 0) + 1;
+      /* dup 변경 번호(카드별) — sync.js mergePoca 가 차감(−4)과 적립(+1)을 순서대로 반영하는 기준 */
+      st.dupSeq[card.id] = Math.max(0, Math.floor(Number(st.dupSeq[card.id]) || 0)) + 1;
       duplicate = true;
     } else {
       st.pieces[card.id] = before + 1;
