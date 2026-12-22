@@ -15,8 +15,8 @@
  *          → landed. 바퀴는 한 번만 그려 CSS transform(GPU 합성)으로 회전하고, 칸 경계를 지날 때마다
  *          포인터가 스프링으로 살짝 튕겼다 돌아온다.
  *      → `Poca` 저장소(study_lab_poca_v1 v2)에 서버 확정 카드를 반영(같은 poca_code 는 1회만).
- *   4) 100점 시험당 2조각 → 1/2, 2/2 두 번 룰렛 STOP. 2/2 가 끝나면 부모님
- *      /study/admin 감사 로그 문구 "HYP 영어 100점 보상 - {시험명} ({영역}) · 포카 2조각".
+ *   4) 100점 시험당 4조각(포카 1장) → 1/4, 2/4, 3/4, 4/4 네 번 룰렛 STOP. 4/4 가 끝나면 부모님
+ *      /study/admin 감사 로그 문구 "HYP 영어 100점 보상 - {시험명} ({영역}) · 포카 4조각".
  *
  *  의존: 없음 (바닐라 JS · localStorage · fetch · canvas). poca.js/vocab.js 와 같은
  *  `study_lab_poca_v1` (v2) 스키마를 직접 읽고 쓴다(둘 다 normalize 후 렌더하므로 호환).
@@ -28,6 +28,7 @@
   var STORE_KEY = "study_lab_poca_v1";
   var RECEIPT_KEY = "study_lab_reward_receipt_v1";
   var PER_CARD = 4;
+  var PIECES_PER_EXAM = 4;       // 100점 시험 1건당 지급 조각 수 = 포카 1장(4조각)
   var HISTORY_MAX = 120;
   var DEFAULT_API = "http://151.145.74.100:5000/study/reward/hyp";
   var WHEEL_SEG = 360 / 10;
@@ -530,6 +531,9 @@
     if (a.completed) return "4/4 완성! 🎊";
     return a.progress + "/4 조각";
   }
+  function piecesLabel(total) {
+    return "포카 " + total + "조각" + (num(total, 0) === PER_CARD ? " (1장)" : "");
+  }
   function buildResultDots(progress, duplicate) {
     var lit = duplicate ? 4 : progress;
     var dots = "";
@@ -674,7 +678,7 @@
       (item.claimed_slots || []).forEach(function (s) {
         try { if (s && s.card) applyCardToPoca(s.card, s.poca_code, { slot: s.slot, event_id: item.event_id }); } catch (e) { /* */ }
       });
-      var claimed = num(item.claimed, 0), total = num(item.pieces_total, 2);
+      var claimed = num(item.claimed, 0), total = num(item.pieces_total, PIECES_PER_EXAM);
       var avg = classAvgText(item);
       var wrap = makeOverlay(
         '<canvas class="hyp-confetti-canvas" aria-hidden="true"></canvas>' +
@@ -695,7 +699,7 @@
               '<span>' + esc(item.date || "") + "</span>" +
             "</div>" +
           "</div>" +
-          '<p class="hyp-reward-line">🃏 100점 보상 <b>포카 ' + total + "조각</b> · 룰렛 STOP " + total + "번!</p>" +
+          '<p class="hyp-reward-line">🃏 100점 보상 <b>' + esc(piecesLabel(total)) + "</b> · 룰렛 STOP " + total + "번!</p>" +
           '<button type="button" class="hyp-btn primary" data-hyp="start">' +
             (claimed > 0 ? ("🎰 이어서 뽑기 (" + (claimed + 1) + "/" + total + ")") : "🎰 포카 뽑기 시작") +
           "</button>" +
@@ -711,7 +715,7 @@
 
     /* ── 2) 룰렛 회전 → STOP → 서버 확정 칸으로 감속 정지 ── */
     function openRoulette(item) {
-      var claimed0 = num(item.claimed, 0), total = num(item.pieces_total, 2);
+      var claimed0 = num(item.claimed, 0), total = num(item.pieces_total, PIECES_PER_EXAM);
       var slotNow = claimed0 + 1;
       var wrap = makeOverlay(
         '<div class="hyp-panel hyp-roulette-panel">' +
@@ -887,7 +891,7 @@
           if (inst.session !== sess || sess.state !== "waiting_claim") return;
           sess.state = "spinning";
           if (err && err.status === 409 && err.data && err.data.complete) {
-            setHint("이미 두 조각을 모두 받았어요. 🎉", false);
+            setHint("이미 네 조각(포카 1장)을 모두 받았어요. 🎉", false);
             stopBtn.disabled = true;
             stopBtn.textContent = "이미 완료됨";
             setCloseEnabled(true);
@@ -926,7 +930,7 @@
         updateBadge();
       }
       var card = CARD_BY_ID[r.card] || CARD_BY_ID[(applied && applied.card)] || null;
-      var complete = !!res.complete || item.claimed >= num(item.pieces_total, 2);
+      var complete = !!res.complete || item.claimed >= num(item.pieces_total, PIECES_PER_EXAM);
       var progressText, dotsHtml;
       if (applied) {
         progressText = resultProgressText(applied);
@@ -945,7 +949,7 @@
         '<canvas class="hyp-confetti-canvas" aria-hidden="true"></canvas>' +
         '<div class="hyp-panel hyp-result-panel">' +
           '<button type="button" class="hyp-x" data-hyp="result-close" aria-label="닫기">✕</button>' +
-          '<span class="hyp-result-kicker">' + (complete ? "🃏 HYP 100점 보상 완료 · 2/2" : ("🃏 포카 조각 획득 · " + res.slot + "/" + res.pieces_total)) + "</span>" +
+          '<span class="hyp-result-kicker">' + (complete ? "🃏 HYP 100점 보상 완료 · " : "🃏 포카 조각 획득 · ") + res.slot + "/" + res.pieces_total + "</span>" +
           '<div class="hyp-result-card' + (applied && (applied.completed || applied.duplicate) ? " complete" : "") + '" style="--c1:' + c1 + ";--c2:" + c2 + '">' +
             '<div class="hyp-result-season">' + esc((card ? card.seasonTag : (r.season === "s2" ? "S2" : "S1"))) + " · " + esc(seasonText) + "</div>" +
             '<div class="hyp-result-name">' + esc(r.name || (card && card.name) || "") + '<span class="hyp-result-grade">' + esc(r.grade || (card && card.grade) || "") + "</span></div>" +
@@ -985,7 +989,7 @@
           setNote("또 다른 100점 시험이 있어요!", "ok");
           setTimeout(function () { if (inst.pending.length) openCelebrate(inst.pending[0]); }, 220);
         } else {
-          setNote("포카 2조각 획득 완료! 부모님 감사 로그에 기록됐어요. 🎉", "ok");
+          setNote(piecesLabel(num(res.pieces_total, PIECES_PER_EXAM)) + " 획득 완료! 부모님 감사 로그에 기록됐어요. 🎉", "ok");
         }
       });
       try { if (done) done.focus(); else if (again) again.focus(); } catch (e) { /* */ }
@@ -1009,7 +1013,7 @@
   }
 
   root.HypRoulette = {
-    version: "2026.12.21.3",
+    version: "2026.12.22.1",
     mount: mount,
     applyCardToPoca: applyCardToPoca,
     targetRotation: targetRotation,
