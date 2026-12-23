@@ -17,6 +17,8 @@
  *                  resetAt(학습 기록 초기화 시각)보다 오래된 카드(last <= resetAt)와 리셋 이전 상태는 되살리지 않는다
  *      stars     : 📖 암기 리스트 별표(hamboka.list.stars) 단어별 {v:1|0, t:ms} 최신 우선 (해제는 tombstone)
  *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
+ *      hanja     : 🀄 漢 독해 한자(study_lab_hanja_v1) 항목별 { k:{v,t}, s:{v,t} } — 알겠음(k)·별표(s) 각각 타임스탬프 LWW
+ *                  해제(v:0)도 tombstone · 같은 시각이면 켬(1) 우선 · FSRS/포카/시간/시청권과 분리
  *      vocab.activeSession : ▶ 이어하기 진행 중인 학습 세션 스냅샷 — updatedAt LWW · 완료/버리기는 data:null tombstone(updatedAt)
  *                  resetAt 이하의 세션은 되살리지 않는다 · 카드 FSRS·별표와 분리된 필드
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
@@ -141,6 +143,9 @@
       var st = Core.normalizeStars(val);
       return Object.keys(Core.starsActiveIds(st)).length === 0 && !st.resetAt;
     }
+    if (k === K.hanja) {
+      return Core.hanjaIsEmpty(val);
+    }
     return false;
   }
 
@@ -153,13 +158,14 @@
       vocab: readJson(K.vocab),
       reward: readJson(K.reward),
       stars: readJson(K.stars),
+      hanja: readJson(K.hanja),
       ts: { science: S.meta.science, korean: S.meta.korean, vocab: S.meta.vocab }
     };
   }
 
   function takeSnapshots() {
     S.snapshots = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars].forEach(function (k) {
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja].forEach(function (k) {
       var r = readRaw(k);
       S.snapshots[k] = r == null ? null : r;
     });
@@ -181,6 +187,7 @@
     desired[K.vocab] = Core.vocabForStorage(doc.vocab);
     desired[K.reward] = doc.reward || null;
     desired[K.stars] = Core.starsForStorage(doc.listStars);
+    desired[K.hanja] = Core.hanjaForStorage(doc.hanja);
 
     var changed = [];
     Object.keys(desired).forEach(function (k) {
@@ -461,7 +468,7 @@
   }
   function rawSnapshot() {
     var out = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars].forEach(function (k) { out[k] = readRaw(k); });
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja].forEach(function (k) { out[k] = readRaw(k); });
     return out;
   }
 
@@ -521,7 +528,7 @@
   /* pushNow PUT 대기 중 로컬에 새로 생긴 변경 분류 — 중요 변경만 재예약, 타이머 틱은 45초 플러시 */
   function detectLateChanges(sentRaw) {
     var important = false, time = false;
-    [K.sci, K.kor, K.vocab, K.poca, K.reward, K.stars].forEach(function (k) {
+    [K.sci, K.kor, K.vocab, K.poca, K.reward, K.stars, K.hanja].forEach(function (k) {
       var raw = readRaw(k);
       if ((sentRaw[k] == null ? null : sentRaw[k]) !== (raw == null ? null : raw)) important = true;
     });
@@ -606,7 +613,7 @@
         important = true;
       }
     });
-    [K.poca, K.reward, K.stars].forEach(function (k) {
+    [K.poca, K.reward, K.stars, K.hanja].forEach(function (k) {
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
@@ -637,7 +644,7 @@
       if (readToken()) schedulePush(0); else setStatus("readonly");
       return;
     }
-    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars];
+    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja];
     if (tracked.indexOf(e.key) === -1) return;
     S.snapshots[e.key] = e.newValue;
     dispatchApplied([e.key]);
@@ -838,7 +845,8 @@
       kor: "study_lab_study_korean_v1",
       vocab: "omr_vocab_v1",
       reward: "study_lab_reward_receipt_v1",
-      stars: "hamboka.list.stars"
+      stars: "hamboka.list.stars",
+      hanja: "study_lab_hanja_v1"
     },
     debounceMs: 1500,
     timeFlushMs: 45000,           /* K.time 타이머 틱 전용 플러시 주기 — 1초 폴링마다 배지·디바운스가 흔들리지 않게 */
@@ -1519,6 +1527,66 @@
     return out;
   }
 
+  /* ── 🀄 漢 독해 한자 (study_lab_hanja_v1) ──
+   *  · 로컬/원격: { v:1, marks:{ [한자id]: { k:{v:0|1,t:ms}, s:{v:0|1,t:ms} } }, updatedAt }
+   *    k = 알겠음 · s = 별표. 항목별·필드별 타임스탬프 LWW — 해제(v:0)도 tombstone 으로 남아
+   *    다른 기기의 옛 알겠음/별표를 되살리지 않는다 · 같은 시각이면 켬(1) 우선(결정적)
+   *  · FSRS·포카 조각·공부 시간·시청권과 완전히 분리된 필드 */
+  function normalizeHanja(raw) {
+    var d = { v: 1, marks: {}, updatedAt: 0 };
+    if (!isObj(raw)) return d;
+    d.updatedAt = Math.max(0, Math.floor(num(raw.updatedAt)));
+    if (isObj(raw.marks)) {
+      Object.keys(raw.marks).forEach(function (id) {
+        var m = raw.marks[id];
+        if (!isObj(m)) return;
+        var out = {};
+        ["k", "s"].forEach(function (f) {
+          var fv = m[f];
+          if (!isObj(fv)) return;
+          out[f] = { v: fv.v ? 1 : 0, t: Math.max(0, Math.floor(num(fv.t))) };
+        });
+        if (out.k || out.s) d.marks[str(id)] = out;
+      });
+    }
+    return d;
+  }
+  function mergeHanja(a, b) {
+    var A = normalizeHanja(a), B = normalizeHanja(b);
+    var out = { v: 1, marks: {}, updatedAt: Math.max(A.updatedAt, B.updatedAt) };
+    var ids = {};
+    Object.keys(A.marks).concat(Object.keys(B.marks)).forEach(function (id) { ids[id] = true; });
+    Object.keys(ids).forEach(function (id) {
+      var ma = A.marks[id] || {}, mb = B.marks[id] || {};
+      var row = {};
+      ["k", "s"].forEach(function (f) {
+        var fa = ma[f], fb = mb[f];
+        if (!fa && !fb) return;
+        var win;
+        if (fa && !fb) win = fa;
+        else if (fb && !fa) win = fb;
+        else if (fb.t > fa.t) win = fb;
+        else if (fa.t > fb.t) win = fa;
+        else win = fa.v >= fb.v ? fa : fb;   /* 같은 시각이면 켬(1) 우선 */
+        row[f] = { v: win.v, t: win.t };
+        if (win.t > out.updatedAt) out.updatedAt = win.t;
+      });
+      if (row.k || row.s) out.marks[id] = row;
+    });
+    return out;
+  }
+  function hanjaForStorage(h) { return normalizeHanja(h); }
+  function hanjaIsEmpty(raw) {
+    var H = normalizeHanja(raw);
+    if (H.updatedAt > 0) return false;
+    var ids = Object.keys(H.marks);
+    for (var i = 0; i < ids.length; i++) {
+      var m = H.marks[ids[i]];
+      if ((m.k && m.k.v) || (m.s && m.s.v)) return false;
+    }
+    return true;
+  }
+
   /* ── 문서 ── */
   function emptyDoc() {
     return {
@@ -1533,6 +1601,7 @@
       },
       vocab: Object.assign(defaultVocab(), { updatedAt: 0 }),
       listStars: normalizeStars(null),
+      hanja: normalizeHanja(null),
       reward: null
     };
   }
@@ -1554,6 +1623,7 @@
       },
       vocab: v,
       listStars: normalizeStars(r.listStars),
+      hanja: normalizeHanja(r.hanja),
       reward: normalizeReward(r.reward)
     };
   }
@@ -1584,6 +1654,7 @@
       },
       vocab: vocab,
       listStars: mergeStars(ls.stars != null ? ls.stars : ls.listStars, R.listStars, vocab.resetAt),
+      hanja: mergeHanja(ls.hanja, R.hanja),
       reward: mergeReward(ls.reward, R.reward)
     };
   }
@@ -1595,6 +1666,7 @@
       study_lab: { science: d.study_lab.science, korean: d.study_lab.korean },
       vocab: vocabForStorage(d.vocab),
       listStars: normalizeStars(d.listStars),
+      hanja: hanjaForStorage(d.hanja),
       reward: d.reward
     };
   }
@@ -1606,6 +1678,7 @@
       study_lab: { science: normalizeSci(l.sci), korean: normalizeKor(l.kor) },
       vocab: normalizeVocab(l.vocab),
       listStars: normalizeStars(l.stars != null ? l.stars : l.listStars),
+      hanja: normalizeHanja(l.hanja),
       reward: normalizeReward(l.reward)
     };
   }
@@ -1623,6 +1696,7 @@
     normalizeActiveSession: normalizeActiveSession, mergeActiveSession: mergeActiveSession,
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
     normalizeStars: normalizeStars, mergeStars: mergeStars, starsActiveIds: starsActiveIds, starsForStorage: starsForStorage,
+    normalizeHanja: normalizeHanja, mergeHanja: mergeHanja, hanjaForStorage: hanjaForStorage, hanjaIsEmpty: hanjaIsEmpty,
     normalizeReward: normalizeReward, mergeReward: mergeReward,
     emptyDoc: emptyDoc, normalizeDoc: normalizeDoc, mergeDocs: mergeDocs, dataOfDoc: dataOfDoc, dataOfLocal: dataOfLocal
   };
