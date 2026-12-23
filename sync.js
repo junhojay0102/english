@@ -19,6 +19,8 @@
  *                  resetAt(학습 기록 초기화 시각) 이하의 별표·해제는 되살리지 않는다 · FSRS/포카/시간/시청권과 분리
  *      hanja     : 🀄 漢 독해 한자(study_lab_hanja_v1) 항목별 { k:{v,t}, s:{v,t} } — 알겠음(k)·별표(s) 각각 타임스탬프 LWW
  *                  해제(v:0)도 tombstone · 같은 시각이면 켬(1) 우선 · FSRS/포카/시간/시청권과 분리
+ *      geom      : 📐 도형 개념 봤어요(study_lab_geom_viewed_v1) 카드별 { v:0|1, t:ms } — 타임스탬프 LWW
+ *                  해제(v:0)도 tombstone · 같은 시각이면 켬(1) 우선 · FSRS/포카/시간/시청권과 분리
  *      vocab.activeSession : ▶ 이어하기 진행 중인 학습 세션 스냅샷 — updatedAt LWW · 완료/버리기는 data:null tombstone(updatedAt)
  *                  resetAt 이하의 세션은 되살리지 않는다 · 카드 FSRS·별표와 분리된 필드
  *  - 변경 감지: 1초 폴링 + storage 이벤트 → 1.5초 디바운스 후 자동 PUT (토큰 있을 때만)
@@ -146,6 +148,9 @@
     if (k === K.hanja) {
       return Core.hanjaIsEmpty(val);
     }
+    if (k === K.geom) {
+      return Core.geomIsEmpty(val);
+    }
     return false;
   }
 
@@ -159,13 +164,14 @@
       reward: readJson(K.reward),
       stars: readJson(K.stars),
       hanja: readJson(K.hanja),
+      geom: readJson(K.geom),
       ts: { science: S.meta.science, korean: S.meta.korean, vocab: S.meta.vocab }
     };
   }
 
   function takeSnapshots() {
     S.snapshots = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja].forEach(function (k) {
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja, K.geom].forEach(function (k) {
       var r = readRaw(k);
       S.snapshots[k] = r == null ? null : r;
     });
@@ -188,6 +194,7 @@
     desired[K.reward] = doc.reward || null;
     desired[K.stars] = Core.starsForStorage(doc.listStars);
     desired[K.hanja] = Core.hanjaForStorage(doc.hanja);
+    desired[K.geom] = Core.geomForStorage(doc.geom);
 
     var changed = [];
     Object.keys(desired).forEach(function (k) {
@@ -468,7 +475,7 @@
   }
   function rawSnapshot() {
     var out = {};
-    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja].forEach(function (k) { out[k] = readRaw(k); });
+    [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja, K.geom].forEach(function (k) { out[k] = readRaw(k); });
     return out;
   }
 
@@ -528,7 +535,7 @@
   /* pushNow PUT 대기 중 로컬에 새로 생긴 변경 분류 — 중요 변경만 재예약, 타이머 틱은 45초 플러시 */
   function detectLateChanges(sentRaw) {
     var important = false, time = false;
-    [K.sci, K.kor, K.vocab, K.poca, K.reward, K.stars, K.hanja].forEach(function (k) {
+    [K.sci, K.kor, K.vocab, K.poca, K.reward, K.stars, K.hanja, K.geom].forEach(function (k) {
       var raw = readRaw(k);
       if ((sentRaw[k] == null ? null : sentRaw[k]) !== (raw == null ? null : raw)) important = true;
     });
@@ -613,7 +620,7 @@
         important = true;
       }
     });
-    [K.poca, K.reward, K.stars, K.hanja].forEach(function (k) {
+    [K.poca, K.reward, K.stars, K.hanja, K.geom].forEach(function (k) {
       var raw = readRaw(k);
       if ((S.snapshots[k] == null ? null : S.snapshots[k]) !== (raw == null ? null : raw)) {
         S.snapshots[k] = raw == null ? null : raw;
@@ -644,7 +651,7 @@
       if (readToken()) schedulePush(0); else setStatus("readonly");
       return;
     }
-    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja];
+    var tracked = [K.poca, K.time, K.sci, K.kor, K.vocab, K.reward, K.stars, K.hanja, K.geom];
     if (tracked.indexOf(e.key) === -1) return;
     S.snapshots[e.key] = e.newValue;
     dispatchApplied([e.key]);
@@ -846,7 +853,8 @@
       vocab: "omr_vocab_v1",
       reward: "study_lab_reward_receipt_v1",
       stars: "hamboka.list.stars",
-      hanja: "study_lab_hanja_v1"
+      hanja: "study_lab_hanja_v1",
+      geom: "study_lab_geom_viewed_v1"
     },
     debounceMs: 1500,
     timeFlushMs: 45000,           /* K.time 타이머 틱 전용 플러시 주기 — 1초 폴링마다 배지·디바운스가 흔들리지 않게 */
@@ -1587,6 +1595,61 @@
     return true;
   }
 
+  /* ── 📐 도형 개념 봤어요 (study_lab_geom_viewed_v1) ──
+   *  · 로컬/원격: { v:1, viewed:{ [개념카드id]: { v:0|1, t:ms } }, updatedAt }
+   *    카드별 타임스탬프 LWW — 해제(v:0)도 tombstone 으로 남아 다른 기기의 옛 봤어요를 되살리지 않는다
+   *    같은 시각이면 켬(1) 우선(결정적) · 옛 단순 맵 { c101:true } 도 normalizeGeom 에서 호환
+   *  · FSRS·포카 조각·공부 시간·시청권과 완전히 분리된 필드 */
+  function normalizeGeom(raw) {
+    var d = { v: 1, viewed: {}, updatedAt: 0 };
+    if (!isObj(raw)) return d;
+    d.updatedAt = Math.max(0, Math.floor(num(raw.updatedAt)));
+    if (isObj(raw.viewed)) {
+      Object.keys(raw.viewed).forEach(function (id) {
+        var m = raw.viewed[id];
+        if (isObj(m)) {
+          d.viewed[str(id)] = { v: m.v ? 1 : 0, t: Math.max(0, Math.floor(num(m.t))) };
+        } else if (m === true || m === 1) {
+          d.viewed[str(id)] = { v: 1, t: 1 };
+        }
+      });
+    } else {
+      Object.keys(raw).forEach(function (id) {
+        if (id === "v" || id === "updatedAt") return;
+        if (raw[id] === true) d.viewed[str(id)] = { v: 1, t: 1 };
+      });
+    }
+    return d;
+  }
+  function mergeGeom(a, b) {
+    var A = normalizeGeom(a), B = normalizeGeom(b);
+    var out = { v: 1, viewed: {}, updatedAt: Math.max(A.updatedAt, B.updatedAt) };
+    var ids = {};
+    Object.keys(A.viewed).concat(Object.keys(B.viewed)).forEach(function (id) { ids[id] = true; });
+    Object.keys(ids).forEach(function (id) {
+      var va = A.viewed[id], vb = B.viewed[id];
+      var win;
+      if (va && !vb) win = va;
+      else if (vb && !va) win = vb;
+      else if (vb.t > va.t) win = vb;
+      else if (va.t > vb.t) win = va;
+      else win = va.v >= vb.v ? va : vb;   /* 같은 시각이면 켬(1) 우선 */
+      out.viewed[id] = { v: win.v, t: win.t };
+      if (win.t > out.updatedAt) out.updatedAt = win.t;
+    });
+    return out;
+  }
+  function geomForStorage(g) { return normalizeGeom(g); }
+  function geomIsEmpty(raw) {
+    var G = normalizeGeom(raw);
+    if (G.updatedAt > 0) return false;
+    var ids = Object.keys(G.viewed);
+    for (var i = 0; i < ids.length; i++) {
+      if (G.viewed[ids[i]].v) return false;
+    }
+    return true;
+  }
+
   /* ── 문서 ── */
   function emptyDoc() {
     return {
@@ -1602,6 +1665,7 @@
       vocab: Object.assign(defaultVocab(), { updatedAt: 0 }),
       listStars: normalizeStars(null),
       hanja: normalizeHanja(null),
+      geom: normalizeGeom(null),
       reward: null
     };
   }
@@ -1624,6 +1688,7 @@
       vocab: v,
       listStars: normalizeStars(r.listStars),
       hanja: normalizeHanja(r.hanja),
+      geom: normalizeGeom(r.geom),
       reward: normalizeReward(r.reward)
     };
   }
@@ -1655,6 +1720,7 @@
       vocab: vocab,
       listStars: mergeStars(ls.stars != null ? ls.stars : ls.listStars, R.listStars, vocab.resetAt),
       hanja: mergeHanja(ls.hanja, R.hanja),
+      geom: mergeGeom(ls.geom, R.geom),
       reward: mergeReward(ls.reward, R.reward)
     };
   }
@@ -1667,6 +1733,7 @@
       vocab: vocabForStorage(d.vocab),
       listStars: normalizeStars(d.listStars),
       hanja: hanjaForStorage(d.hanja),
+      geom: geomForStorage(d.geom),
       reward: d.reward
     };
   }
@@ -1679,6 +1746,7 @@
       vocab: normalizeVocab(l.vocab),
       listStars: normalizeStars(l.stars != null ? l.stars : l.listStars),
       hanja: normalizeHanja(l.hanja),
+      geom: normalizeGeom(l.geom),
       reward: normalizeReward(l.reward)
     };
   }
@@ -1697,6 +1765,7 @@
     mergeCardEntries: mergeCardEntries, mergeVocab: mergeVocab,
     normalizeStars: normalizeStars, mergeStars: mergeStars, starsActiveIds: starsActiveIds, starsForStorage: starsForStorage,
     normalizeHanja: normalizeHanja, mergeHanja: mergeHanja, hanjaForStorage: hanjaForStorage, hanjaIsEmpty: hanjaIsEmpty,
+    normalizeGeom: normalizeGeom, mergeGeom: mergeGeom, geomForStorage: geomForStorage, geomIsEmpty: geomIsEmpty,
     normalizeReward: normalizeReward, mergeReward: mergeReward,
     emptyDoc: emptyDoc, normalizeDoc: normalizeDoc, mergeDocs: mergeDocs, dataOfDoc: dataOfDoc, dataOfLocal: dataOfLocal
   };
