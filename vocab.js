@@ -1524,7 +1524,7 @@
       '<span class="ps-count">' + streak + '/' + Poca.PIECE_EVERY + '</span>' +
       '<span class="ps-bar" aria-hidden="true"><i style="width:' + pct + '%"></i></span>' +
       '<a class="ps-binder" href="' + STUDY_LAB_URL + '" target="_blank" rel="noopener">바인더 ' + sum.completed + '장' + (sum.special ? ' ★' + sum.special : '') + ' →</a>' +
-      '<a class="ps-reward" href="' + TimeReward.rewardLinkURL(sum.completed) + '" aria-label="시크릿 자컨 상영관 열기 — 영상 시청권 ' + tin.balance + '장">🎬 영상 시청권 ' + tin.balance + '장 · 상영관 →</a>' +
+      '<a class="ps-reward" href="' + TimeReward.rewardLinkURL(sum.completed) + '" aria-label="보상센터 열기 — 영상 시청권 ' + tin.balance + '장">🎬 영상 시청권 ' + tin.balance + '장 · 보상센터 →</a>' +
       (function () {
         // 정상 검증(verified) 배지는 평소 UI에 표시하지 않는다 — 위조·불일치 경고만 노출.
         const rc = RewardReceipt.load();
