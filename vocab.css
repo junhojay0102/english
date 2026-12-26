@@ -509,17 +509,18 @@ input[type='time'] { flex: 0 0 104px; width: 104px; padding: 9px 7px; text-align
 .award-modal { position: relative; text-align: center; overflow: hidden; }
 .award-modal::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 4px; background: linear-gradient(90deg, var(--poca-c1), var(--poca-c2)); }
 .aw-kicker { font-size: 12px; font-weight: 900; letter-spacing: 0.08em; color: var(--poca-c2); }
+/* 2×2 포카 아트 — 원본 이미지를 아트 전체에 1장으로 깔고(비율 0.64 ≈ 560×880),
+   열린 칸은 투명 창으로 보여 준다(칸 경계·틈·둥근 모서리로 얼굴이 갈라지지 않고 이어진다).
+   잠긴 칸만 불투명 타일로 덮는다. 행 높이는 1fr 1fr 로 고정(top 행에 🔒 이 없어도 동일). */
 .aw-art {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 3px; width: 112px; height: 156px;
-  margin: 10px auto 8px; border-radius: 14px; padding: 3px;
-  background: linear-gradient(135deg, var(--poca-c1), var(--poca-c2));
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 0; width: 102px; height: 156px;
+  margin: 10px auto 8px; border-radius: 14px; padding: 3px; position: relative; overflow: hidden;
+  background-image: var(--poca-img), linear-gradient(135deg, var(--poca-c1), var(--poca-c2));
+  background-size: 100% 100%, 100% 100%; background-repeat: no-repeat, no-repeat;
+  background-origin: content-box, border-box; background-clip: content-box, border-box;
 }
-.aw-cell { border-radius: 8px; background: rgba(255, 255, 255, 0.18); display: flex; align-items: center; justify-content: center; font-size: 15px; color: rgba(255, 255, 255, 0.7); overflow: hidden; position: relative; }
-.aw-cell.open { background-image: var(--poca-img); background-size: 200% 200%; background-repeat: no-repeat; }
-.aw-cell.q0 { background-position: 0% 0%; }
-.aw-cell.q1 { background-position: 100% 0%; }
-.aw-cell.q2 { background-position: 0% 100%; }
-.aw-cell.q3 { background-position: 100% 100%; }
+.aw-cell { border-radius: 8px; background: linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18)), linear-gradient(135deg, var(--poca-c1), var(--poca-c2)); display: flex; align-items: center; justify-content: center; font-size: 15px; line-height: 1; color: rgba(255, 255, 255, 0.7); overflow: hidden; position: relative; }
+.aw-cell.open { background: transparent; }
 .aw-cell.fresh { box-shadow: inset 0 0 0 2px #fff; }
 .aw-name { font-size: 21px; font-weight: 900; }
 .aw-grade { display: inline-block; font-size: 10.5px; font-weight: 900; padding: 2px 7px; border-radius: 999px; color: #fff; margin-left: 4px; vertical-align: 2px; background: linear-gradient(135deg, var(--poca-c1), var(--poca-c2)); }
