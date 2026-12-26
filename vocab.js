@@ -1785,6 +1785,18 @@
     }
     finishAnswer(s, card, res.correct, null);
   }
+  function toggleFlashReveal() {
+    const s = App.ui.session;
+    if (!s || s.mode !== "flash") return;
+    s.revealed = !s.revealed;
+    if (s.revealed) { render(); return; } /* 펼침(앞→뒤): 높이 증가 — 클램프 없음 */
+    /* 접기(뒤→앞): 뜻·예문이 접혀 문서 높이가 줄고 scrollY 가 자동으로 당겨질 수 있다(클램프).
+     * 그 변동을 "위로 스크롤"로 오판해 상단 세그먼트 바(#nav)가 튀어나오지 않도록
+     * render 직전·직후에 스크롤 기준선을 다시 잡고 잠깐 가드한다. */
+    navResetBaseline(NAV_FLIP_GUARD_MS);
+    render();
+    navResetBaseline(NAV_FLIP_GUARD_MS);
+  }
   function flashGrade(g) {
     const s = App.ui.session; if (!s || s.mode !== "flash") return;
     const card = currentCard(s); if (!card) return;
@@ -1802,10 +1814,16 @@
     if (pv.clamped) dueTxt = "시험 전 (원래 " + fmtInterval(pv.naturalDays) + ")";
     else dueTxt = fmtInterval(pv.days) + " 후";
     s.idx++;
-    if (s.idx >= s.queue.length) { s.finished = true; clearActiveSession(); render(); window.scrollTo(0, 0); return; } /* 완료 → tombstone */
+    if (s.idx >= s.queue.length) { s.finished = true; clearActiveSession(); render(); window.scrollTo(0, 0); revealNav(); return; } /* 완료 → tombstone */
     s.revealed = false;
     saveActiveSessionFromUi(s);
+    /* 채점하면 다음 카드 '앞면'으로 바뀌며 카드 뒤(뜻·예문)가 접혀 문서 높이가 줄어든다.
+     * 그때 브라우저가 scrollY 를 위로 클램프해도 onWindowScroll 이 "사용자가 위로 스크롤했다"고
+     * 오판해 상단 세그먼트 바(#nav)가 튀어나오지 않도록, render 직전·직후에 스크롤 기준선을
+     * 다시 잡고 레이아웃 전환이 끝날 만큼 잠깐 가드(NAV_GRADE_GUARD_MS)를 건다. */
+    navResetBaseline(NAV_GRADE_GUARD_MS);
     render();
+    navResetBaseline(NAV_GRADE_GUARD_MS);
     toast(card.word + " · 다음 복습 " + dueTxt);
   }
   function startPlan() {
@@ -3154,11 +3172,7 @@
       case "exitSession": exitSession(); return;
       case "resumeSession": resumeSession(); return;
       case "discardSession": discardSession(); return;
-      case "flipCard": {
-        const s = App.ui.session;
-        if (s && s.mode === "flash") { s.revealed = !s.revealed; render(); }
-        return;
-      }
+      case "flipCard": toggleFlashReveal(); return;
       case "toggleFlashEx": App.state.pref.flashShowEx = !App.state.pref.flashShowEx; saveState(); render(); return;
       case "grade": flashGrade(Number(ds.g) || 3); return;
       case "toggleHint": { const s = App.ui.session; if (s) { s.showHint = !s.showHint; saveActiveSessionFromUi(s); render(); } return; }
@@ -3235,8 +3249,7 @@
     }
     const fc = t.closest("#flashCard");
     if (fc && App.ui.view === "session" && App.ui.session && App.ui.session.mode === "flash") {
-      App.ui.session.revealed = !App.ui.session.revealed;
-      render();
+      toggleFlashReveal();
     }
   }
   function onDocChange(e) {
@@ -3280,17 +3293,40 @@
    * · Pointer Events 하나로 터치·마우스·펜을 처리한다(터치/마우스 중복 발화 없음).
    * · 카드가 손가락을 따라 translate3d(dx) + 미세 rotate 로 움직이고,
    *   |dx| >= 20 이면 .will-again / .will-good, |dx| >= 48 이면 카드 안 배지(← 모름 / 알음 →)를 띄운다.
-   * · |dx| >= 48 && |dx| > |dy| * 1.15 에서 손을 떼면 등급 적용, 미만·pointercancel 이면 제자리로 스냅백.
+   * · 손을 뗄 때 ① |dx| >= 48(느린 드래그) 또는 ② 짧은 빠른 플릭(|dx| >= 28 · 최근 속도 >= 0.35 px/ms)
+   *   이면서 가로가 세로보다 우세(|dx| >= |dy|)하면 등급 적용, 아니면·pointercancel 이면 제자리로 스냅백.
+   * · 수평 의도는 |dx| >= 10 && |dx| >= |dy| 에서 잡는다. 초반이 세로로 기울어도 제스처를 버리지 않고
+   *   계속 지켜보다가 가로가 우세해지면 활성화(진짜 세로 스크롤이면 브라우저가 pointercancel 로 정리).
+   * · 카드를 좌우로 밀 때 문서 가로 overflow 가 생기지 않도록 .wrap 이 가로를 clip 한다(vocab.css) —
+   *   안 그러면 모바일 브라우저가 레이아웃 뷰포트를 넓히며 scrollY 를 0 으로 리셋해 #nav 가 튀어나온다.
    * · 스와이프로 드래그한 뒤 뒤따르는 click 은 캡처 단계에서 막아 새 카드가 실수로 뒤집히지 않는다.
-   *   (카드 안 .fc-exbtn(예문 보기)에서 시작한 포인터는 스와이프 대상에서 제외 — 항상 버튼 클릭으로 동작) */
-  const SWIPE_SLOP = 12;      // 탭(뒤집기)으로 인정하는 최대 이동
-  const SWIPE_INTENT = 12;    // 수평 의도 판정 시작(|dx| > 12 && |dx| > |dy| * 1.15)
-  const SWIPE_ON = 20;        // 방향 하이라이트(.will-*) 시작
-  const SWIPE_TRIGGER = 48;   // 등급 확정 임계값
-  const SWIPE_AXIS = 1.15;    // 가로 우세 비율
-  const SWIPE_MAX_SHIFT = 180; // 카드가 따라오는 최대 px
+   *   (카드 안 .fc-exbtn(예문 보기)에서 시작해도 수평으로 끌면 스와이프로 인정, 가만히 탭하면 버튼 클릭) */
+  const SWIPE_SLOP = 12;        // 탭(뒤집기)으로 인정하는 최대 이동
+  const SWIPE_INTENT = 10;      // 수평 의도 판정 시작(|dx| >= 10 && |dx| >= |dy|)
+  const SWIPE_ON = 20;          // 방향 하이라이트(.will-*) 시작
+  const SWIPE_TRIGGER = 48;     // 등급 확정 거리 임계값(느린 드래그)
+  const SWIPE_FLICK_DIST = 28;  // 빠른 플릭으로 인정하는 최소 거리
+  const SWIPE_FLICK_V = 0.35;   // 빠른 플릭 최소 속도(px/ms)
+  const SWIPE_AXIS = 1.0;       // 가로 우세 비율(가로 >= 세로)
+  const SWIPE_MAX_SHIFT = 180;  // 카드가 따라오는 최대 px
+  const SWIPE_BLOCK_MS = 350;   // 스와이프 뒤 유령 click 차단 시간
+  const SWIPE_VEL_WINDOW = 120; // 플릭 속도 계산 최근 구간(ms)
   let swipe = null;
   let swipeBlockClickUntil = 0;
+  function swipeNow() { return (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now(); }
+  /* 손을 뗄 때의 최근 속도(px/ms) — 최근 120ms 안에 움직인 폭으로 계산한다(멈칫한 뒤 놓으면 느리게 나와 플릭 불인정).
+   * 짧은 제스처(전체가 120ms 이내)는 down 지점부터 전체 이동으로 계산 — Chrome 이 pointermove 를
+   * 프레임 단위로 합쳐서(마지막 좌표 하나만 전달) 샘플이 1개뿐이어도 빠른 플릭을 놓치지 않는다. */
+  function swipeSpeedAtUp(st, x, t) {
+    if (t - st.t0 <= SWIPE_VEL_WINDOW) return Math.abs(x - st.x) / Math.max(8, t - st.t0);
+    const h = st.hist || [];
+    let ref = null;
+    for (let i = 0; i < h.length; i++) {
+      if (t - h[i].t <= SWIPE_VEL_WINDOW) { ref = h[i]; break; }
+    }
+    if (!ref) ref = h.length ? h[h.length - 1] : { t: st.t0, x: st.x };
+    return Math.abs(x - ref.x) / Math.max(8, t - ref.t);
+  }
 
   function swipeFc() {
     if (!App.ui || App.ui.view !== "session") return null;
@@ -3337,16 +3373,24 @@
     }
   }
   function onSwipeDown(e) {
-    if (swipe) return; // 멀티터치 두 번째 손가락은 무시
     if (e.pointerType === "mouse" && typeof e.button === "number" && e.button !== 0) return;
+    if (swipe) {
+      /* 멀티터치 두 번째 손가락은 무시. 새 주 포인터가 내려왔는데 이전 swipe 가 남아 있으면
+       * (up/cancel 유실) 낡은 상태를 버리고 새 제스처를 받는다 — 한 번 걸리면 이후 스와이프가
+       * 전부 죽는 일을 막는다. */
+      if (e.isPrimary === false || e.pointerId === swipe.id) return;
+      swipe = null;
+    }
+    swipeBlockClickUntil = 0; // 새 터치 시작 — 이전 스와이프의 click 차단 플래그는 해제
     const t = e.target;
     if (!t || !t.closest) return;
     const fc = t.closest("#flashCard");
     if (!fc || fc !== swipeFc()) return;
-    if (t.closest(".fc-exbtn")) return; // 예문 보기 버튼은 항상 클릭으로만 동작
+    /* 예문 보기 버튼(.fc-exbtn)도 스와이프 시작을 막지 않는다 — 버튼이 카드 한가운데에 있어
+     * 거기서 시작한 스와이프가 통째로 씹히던 문제. 가만히 탭하면(수평 의도 미달) 기존처럼 버튼 클릭. */
     swipe = {
       id: e.pointerId, x: e.clientX, y: e.clientY, fc: fc,
-      active: false, captured: false
+      active: false, captured: false, t0: swipeNow(), hist: []
     };
   }
   function onSwipeMove(e) {
@@ -3354,8 +3398,12 @@
     const fc = swipe.fc;
     if (!fc || !document.body.contains(fc)) { swipe = null; return; }
     const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    /* 속도(플릭) 판정용 샘플 — 최근 8개만 보관 */
+    swipe.hist.push({ t: swipeNow(), x: e.clientX });
+    if (swipe.hist.length > 8) swipe.hist.shift();
     if (!swipe.active) {
-      if (Math.abs(dx) > SWIPE_INTENT && Math.abs(dx) > Math.abs(dy) * SWIPE_AXIS) {
+      if (adx >= SWIPE_INTENT && adx >= ady * SWIPE_AXIS) {
         /* 수평 의도 확정 — 이제부터 카드가 따라오고 기본 동작(선택 등)을 막는다 */
         swipe.active = true;
         fc.classList.add("dragging");
@@ -3365,10 +3413,10 @@
           swipe.captured = true;
           try { fc.setPointerCapture(e.pointerId); } catch (er) { /* */ }
         }
-      } else if (Math.abs(dy) > SWIPE_SLOP && Math.abs(dy) >= Math.abs(dx)) {
-        /* 세로 스크롤로 전환 — 스와이프 포기(pointercancel 이 오면 그때도 정리) */
-        swipe = null; return;
       } else {
+        /* 아직 판정 전. 예전엔 여기서 |dy| 가 크면 swipe=null 로 제스처를 버렸는데, 스와이프 초반 몇 px 이
+         * 세로로 기울었다고 통째로 씹혔다. 이제 버리지 않고 계속 지켜본다 — 진짜 세로 스크롤이면
+         * 브라우저가 스크롤을 시작하며 pointercancel 로 정리하고, 가로가 우세해지면 위 조건으로 활성화. */
         return;
       }
     }
@@ -3380,14 +3428,20 @@
     const st = swipe; swipe = null;
     const fc = st.fc;
     const dx = e.clientX - st.x, dy = e.clientY - st.y;
-    if (!st.active) {
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    const horiz = adx >= ady * SWIPE_AXIS;
+    /* pointermove 가 한 번도 안 왔어도 최종 이동이 수평 의도 이상이면 스와이프로 판정(아주 빠른 플릭) */
+    if (!st.active && !(adx >= SWIPE_INTENT && horiz)) {
       /* 탭(|dx|,|dy| < 12)은 그대로 click → 뒤집기. 살짝이라도 끌었으면 뒤집히지 않게 click 만 막는다 */
-      if (Math.abs(dx) >= SWIPE_SLOP || Math.abs(dy) >= SWIPE_SLOP) swipeBlockClickUntil = Date.now() + 400;
+      if (adx >= SWIPE_SLOP || ady >= SWIPE_SLOP) swipeBlockClickUntil = Date.now() + SWIPE_BLOCK_MS;
       return;
     }
-    swipeBlockClickUntil = Date.now() + 400; // 스와이프 뒤 뒤따르는 click 차단(새 카드 뒤집힘 방지)
+    swipeBlockClickUntil = Date.now() + SWIPE_BLOCK_MS; // 스와이프 뒤 뒤따르는 click 차단(새 카드 뒤집힘 방지)
     if (fc && document.body.contains(fc)) swipeClearVisual(fc, true);
-    if (Math.abs(dx) >= SWIPE_TRIGGER && Math.abs(dx) > Math.abs(dy) * SWIPE_AXIS) {
+    const speed = swipeSpeedAtUp(st, e.clientX, swipeNow()); // px/ms
+    const dragPass = adx >= SWIPE_TRIGGER;
+    const flickPass = adx >= SWIPE_FLICK_DIST && speed >= SWIPE_FLICK_V;
+    if (horiz && (dragPass || flickPass)) {
       const s = App.ui.session;
       if (s && s.mode === "flash" && App.ui.view === "session") {
         if (e.cancelable) { try { e.preventDefault(); } catch (er) { /* */ } }
@@ -3399,7 +3453,7 @@
     if (!swipe) return;
     if (e && e.pointerId !== undefined && e.pointerId !== swipe.id) return;
     const st = swipe; swipe = null;
-    if (st.active) swipeBlockClickUntil = Date.now() + 400;
+    if (st.active) swipeBlockClickUntil = Date.now() + SWIPE_BLOCK_MS;
     if (st.fc && document.body.contains(st.fc)) swipeClearVisual(st.fc, true);
   }
   function onSwipeClickCapture(e) {
@@ -3465,8 +3519,8 @@
    * 위로 스크롤(delta < -8)하면 다시 나타난다. transform/opacity 만 바꿔 layout·scroll anchoring 충격이 없다.
    * 탭 전환·뷰 전환(afterRender / goTab)에서는 항상 보이게 초기화하고,
    * 토글 직후 잠깐(240ms)은 스크롤 이벤트를 무시해 당김 새로고침·작은 레이아웃 변화로 깜박이지 않게 한다. */
-  let navCollapsed = false, navLastY = 0, navRaf = 0, navGuardUntil = 0;
-  const NAV_TOP_SHOW = 40, NAV_DELTA = 8, NAV_GUARD_MS = 240;
+  let navCollapsed = false, navLastY = 0, navRaf = 0, navGuardUntil = 0, navLastDocH = 0;
+  const NAV_TOP_SHOW = 40, NAV_DELTA = 8, NAV_GUARD_MS = 240, NAV_GRADE_GUARD_MS = 320, NAV_FLIP_GUARD_MS = 160;
   function navNow() { return (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now(); }
   function setNavCollapsed(h) {
     const navEl = document.getElementById("nav");
@@ -3477,9 +3531,10 @@
     Array.prototype.forEach.call(navEl.querySelectorAll("button"), function (btn) { btn.tabIndex = navCollapsed ? -1 : 0; });
     measureTopbar();
   }
-  function navResetBaseline() {
+  function navResetBaseline(ms) {
     navLastY = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
-    navGuardUntil = navNow() + NAV_GUARD_MS;
+    navLastDocH = document.documentElement.scrollHeight;
+    navGuardUntil = navNow() + (ms || NAV_GUARD_MS);
   }
   function revealNav() {
     setNavCollapsed(false);
@@ -3491,12 +3546,18 @@
     navRaf = requestAnimationFrame(function () {
       navRaf = 0;
       const y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
-      if (navNow() < navGuardUntil) { navLastY = y; return; }
+      const docH = document.documentElement.scrollHeight;
+      if (navNow() < navGuardUntil) { navLastY = y; navLastDocH = docH; return; }
       const dy = y - navLastY;
+      /* 카드 채점·뒤집기·예문/힌트 접기 등으로 문서 높이가 줄어 스크롤이 위로 당겨진(clamp) 프레임은
+       * 사용자가 위로 스크롤한 게 아니다 — 줄어든 높이만큼 당겨진 경우로 한정해 무시하고 기준선만 옮긴다. */
+      const shrunk = navLastDocH - docH;
+      const atBottom = y >= Math.max(0, docH - window.innerHeight) - 2;
+      if (dy < 0 && shrunk > 0 && atBottom && -dy <= shrunk + 2) { navLastY = y; navLastDocH = docH; return; }
       if (y <= NAV_TOP_SHOW) setNavCollapsed(false);
       else if (dy > NAV_DELTA) setNavCollapsed(true);
       else if (dy < -NAV_DELTA) setNavCollapsed(false);
-      navLastY = y;
+      navLastY = y; navLastDocH = docH;
     });
   }
 
